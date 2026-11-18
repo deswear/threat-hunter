@@ -118,11 +118,16 @@ foreach ($r in $rows) {
 }
 # per third-party app detail
 $danger = 'READ_SMS','RECEIVE_SMS','SEND_SMS','READ_CALL_LOG','PROCESS_OUTGOING_CALLS','RECORD_AUDIO','CAMERA','ACCESS_BACKGROUND_LOCATION','ACCESS_FINE_LOCATION','READ_CONTACTS','READ_PHONE_STATE','BODY_SENSORS'
+$pkgDump = @{}; $cur = $null; $buf = New-Object System.Text.StringBuilder
+foreach ($l in (Sh 'dumpsys package packages')) {
+  if ($l -match '^\s{2}Package \[([^\]]+)\]') { if ($cur) { $pkgDump[$cur] = $buf.ToString() }; $cur = $matches[1]; [void]$buf.Clear() }
+  elseif ($cur) { [void]$buf.AppendLine($l) } }
+if ($cur) { $pkgDump[$cur] = $buf.ToString() }
 $detail = New-Object System.Collections.ArrayList
 $i = 0
 foreach ($r in $third) {
   $i++; if ($i % 15 -eq 0) { Write-Host "      $i / $($third.Count)" }
-  $d = ShS "dumpsys package $($r.Pkg)"
+  $d = $pkgDump[$r.Pkg]; if (-not $d) { $d = ShS "dumpsys package $($r.Pkg)" }
   $granted = @([regex]::Matches($d, 'android\.permission\.([A-Z_]+): granted=true') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
   $dang = @($granted | Where-Object { $_ -in $danger })
   $first = ([regex]::Match($d, 'firstInstallTime=(\S+ \S+)')).Groups[1].Value
