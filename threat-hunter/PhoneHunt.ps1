@@ -1,0 +1,249 @@
+# PhoneHunt.ps1 - Read-only Android threat hunt + health check over adb.
+# Changes NOTHING on the phone. Redacts e-mail addresses and coordinates in every output.
+# Usage: powershell -ExecutionPolicy Bypass -File PhoneHunt.ps1 [-OutDir <dir>] [-Perf] [-Serial <id>]
+param(
+  [string]$Adb    = "$env:USERPROFILE\.claude\tools\android\platform-tools\adb.exe",
+  [string]$OutDir = (Join-Path $env:USERPROFILE ("threat-hunter-raporlar\telefon-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))),
+  [string]$Serial = '',
+  [switch]$Perf,
+  [int]$WaitSeconds = 60
+)
+$ErrorActionPreference = 'SilentlyContinue'
+[Threading.Thread]::CurrentThread.CurrentCulture   = [Globalization.CultureInfo]::InvariantCulture
+[Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::InvariantCulture
+
+if (-not (Test-Path $Adb)) {
+  Write-Host "adb bulunamadi: $Adb" -ForegroundColor Red
+  Write-Host "Google platform-tools gerekli: https://developer.android.com/tools/releases/platform-tools"
+  exit 2
+}
+$sig = Get-AuthenticodeSignature $Adb
+if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Google') { Write-Host "adb imzasi Google degil, calistirilmiyor." -ForegroundColor Red; exit 3 }
+
+New-Item -ItemType Directory -Force $OutDir, (Join-Path $OutDir 'raw') | Out-Null
+& $Adb start-server 2>$null | Out-Null
+
+# ---- wait for an authorized device
+$deadline = (Get-Date).AddSeconds($WaitSeconds); $shownHint = $false
+while ($true) {
+  $devs = (& $Adb devices) | Select-Object -Skip 1 | Where-Object { $_ -match '\S' }
+  $ok = $devs | Where-Object { $_ -match "^(\S+)\s+device$" -and (-not $Serial -or $_ -like "$Serial*") } | Select-Object -First 1
+  if ($ok) { $Serial = ($ok -split '\s+')[0]; break }
+  if (-not $shownHint) {
+    if ($devs -match 'unauthorized') { Write-Host "Telefonda 'USB hata ayiklamaya izin verilsin mi?' sorusuna Izin ver deyin..." -ForegroundColor Yellow }
+    else { Write-Host "Telefon bulunamadi. Kabloyu takin, kilidi acin, USB hata ayiklamayi acin..." -ForegroundColor Yellow }
+    $shownHint = $true }
+  if ((Get-Date) -gt $deadline) { Write-Host "Yetkili cihaz yok, cikiliyor." -ForegroundColor Red; exit 4 }
+  Start-Sleep 2
+}
+
+# ---- helpers
+function Sh([string]$c) { $o = & $Adb -s $Serial shell $c 2>$null; if ($null -eq $o) { @() } else { @($o) } }
+function ShS([string]$c) { (Sh $c) -join "`n" }
+function Cut($s, [int]$n = 220) { $s = [string]$s; if ($s.Length -gt $n) { $s.Substring(0, $n) + '...' } else { $s } }
+$script:acctMap = @{}
+function Red($s) {
+  $s = [string]$s
+  $s = [regex]::Replace($s, '[\w\.\-+]+@[\w\-]+\.[\w\.\-]+', { param($m) if (-not $script:acctMap.ContainsKey($m.Value)) { $script:acctMap[$m.Value] = "<hesap-$($script:acctMap.Count + 1)>" }; $script:acctMap[$m.Value] })
+  [regex]::Replace($s, '-?\d{1,3}\.\d{4,}\s*,\s*-?\d{1,3}\.\d{4,}', '<konum>')
+}
+function Raw($name, $text) { (Red (($text | Out-String))) | Out-File (Join-Path $OutDir "raw\$name.txt") -Encoding utf8 }
+$findings = New-Object System.Collections.ArrayList
+function Add-Finding($sev, $cat, $item, $detail) { [void]$findings.Add([pscustomobject]@{ Severity = $sev; Category = $cat; Item = (Red $item); Detail = (Red (Cut $detail 400)) }) }
+function PkgOf($component) { (([string]$component).Trim() -split '/')[0] }
+
+$vendor = '^(android$|android\.|com\.android\.|com\.google\.|com\.samsung\.|com\.sec\.|com\.knox|com\.sem\.|com\.osp\.|com\.wssyncmldm|com\.wsomacp|com\.skms|com\.monotype|com\.mygalaxy|com\.hiya|com\.qualcomm|vendor\.|com\.microsoft\.appmanager|com\.facebook\.(system|services|appmanager)$)'
+$trustedInstallers = 'com.android.vending','com.sec.android.app.samsungapps','com.samsung.android.app.updatecenter','com.samsung.android.app.omcagent','com.sec.android.preloadinstaller','com.samsung.android.scloud','com.samsung.android.spay'
+$sideloadInstallers = 'com.google.android.packageinstaller','com.android.packageinstaller','com.samsung.android.packageinstaller','com.android.shell'
+$stalker = '(?i)(mspy|flexispy|cocospy|spyic|hoverwatch|thetruthspy|ispyoo|cerberus|kidsguard|clevguard|spyzie|xnspy|umobix|eyezy|spyera|mobistealth|highster|ikeymonitor|spyhuman|trackview|snoopza|easylogger|mobilespy|spymaster|teensafe|monitor\.minder|famisafe|qustodio\.agent|meuspy|catwatchful|spylive|androidmonitor)'
+$masq = '(?i)(system\.?update|update\.?service|sys\.?service|android\.system\.(core|helper|service)|wifi\.?service|battery\.?service|google\.?service\.?framework|play\.?services?\.?update)'
+
+Write-Host "Telefon: $Serial  ->  $OutDir" -ForegroundColor Cyan
+
+# ================= 1. Device integrity / patch level
+Write-Host "[1/9] Cihaz butunlugu..."
+$p = @{}; foreach ($k in 'ro.product.model','ro.product.manufacturer','ro.build.version.release','ro.build.version.security_patch','ro.build.type','ro.build.tags','ro.boot.verifiedbootstate','ro.boot.flash.locked','ro.boot.warranty_bit','ro.debuggable','ro.secure','ro.crypto.state','ro.build.display.id') { $p[$k] = (ShS "getprop $k").Trim() }
+$su = (ShS 'which su 2>/dev/null; ls /system/xbin/su /system/bin/su /sbin/su /su/bin/su 2>/dev/null').Trim()
+$selinux = (ShS 'getenforce').Trim()
+$magisk = (ShS 'pm list packages | grep -i -E "magisk|supersu|kingroot|kingoroot|lsposed|xposed|riru|zygisk|apatch|kernelsu"').Trim()
+Raw 'device' (($p.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) + "su=$su" + "selinux=$selinux" + "rootpkgs=$magisk")
+Add-Finding 'Info' 'Cihaz' "$($p['ro.product.manufacturer']) $($p['ro.product.model'])" "Android $($p['ro.build.version.release']) | build $($p['ro.build.display.id']) | yama $($p['ro.build.version.security_patch'])"
+if ($p['ro.boot.verifiedbootstate'] -and $p['ro.boot.verifiedbootstate'] -ne 'green') { Add-Finding 'High' 'Butunluk' 'Dogrulanmis onyukleme' "Durum: $($p['ro.boot.verifiedbootstate']) (green olmali) - sistem bolumu degistirilmis olabilir" }
+if ($p['ro.boot.flash.locked'] -eq '0') { Add-Finding 'High' 'Butunluk' 'Onyukleyici kilidi' 'ACIK - root/ozel ROM ya da kurcalama' }
+if ($p['ro.boot.warranty_bit'] -eq '1') { Add-Finding 'Medium' 'Butunluk' 'Samsung Knox sayaci' 'Tetiklenmis (0x1) - cihaz gecmiste rootlanmis/ozel yazilim yuklenmis' }
+if ($su) { Add-Finding 'High' 'Butunluk' 'su ikili dosyasi' "Bulundu: $su" }
+if ($magisk) { Add-Finding 'High' 'Butunluk' 'Root/hook paketleri' $magisk }
+if ($selinux -and $selinux -ne 'Enforcing') { Add-Finding 'High' 'Butunluk' 'SELinux' "Durum: $selinux (Enforcing olmali)" }
+if ($p['ro.debuggable'] -eq '1') { Add-Finding 'High' 'Butunluk' 'ro.debuggable=1' 'Uretim disi/hata ayiklama yapisi' }
+if ($p['ro.build.tags'] -and $p['ro.build.tags'] -ne 'release-keys') { Add-Finding 'Medium' 'Butunluk' 'Yapi imzasi' "build.tags=$($p['ro.build.tags'])" }
+if ($p['ro.crypto.state'] -and $p['ro.crypto.state'] -ne 'encrypted') { Add-Finding 'High' 'Butunluk' 'Depolama sifreleme' $p['ro.crypto.state'] }
+$patch = $null; [void][datetime]::TryParseExact($p['ro.build.version.security_patch'], 'yyyy-MM-dd', $null, 'None', [ref]$patch)
+if ($patch) { $age = [int]((Get-Date) - $patch).TotalDays
+  if ($age -gt 180) { Add-Finding 'High' 'Guncellik' 'Guvenlik yamasi' "$age gun eski ($($p['ro.build.version.security_patch']))" }
+  elseif ($age -gt 90) { Add-Finding 'Medium' 'Guncellik' 'Guvenlik yamasi' "$age gun eski ($($p['ro.build.version.security_patch']))" } }
+
+# ================= 2. Settings
+Write-Host "[2/9] Ayarlar..."
+$s = @{}; foreach ($k in 'global adb_enabled','global adb_wifi_enabled','global development_settings_enabled','global http_proxy','global global_http_proxy_host','global private_dns_mode','global private_dns_specifier','global always_on_vpn_app','secure always_on_vpn_app','secure lockscreen.disabled','secure lock_screen_lock_after_timeout','secure enabled_accessibility_services','secure enabled_notification_listeners','secure enabled_input_methods','secure default_input_method','secure autofill_service','secure credential_service','secure mock_location_app','global stay_on_while_plugged_in','global package_verifier_user_consent') {
+  $x = $k -split ' '; $s[$x[1]] = (ShS "settings get $($x[0]) $($x[1])").Trim(); if ($s[$x[1]] -eq 'null') { $s[$x[1]] = '' } }
+Raw 'settings' ($s.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" })
+if ($s['adb_enabled'] -eq '1') { Add-Finding 'Low' 'Ayar' 'USB hata ayiklama acik' 'Tarama bitince Gelistirici secenekleri > USB hata ayiklama kapatilmali' }
+if ($s['adb_wifi_enabled'] -eq '1') { Add-Finding 'Medium' 'Ayar' 'Kablosuz hata ayiklama acik' 'Ayni agdaki cihazlar baglanmayi deneyebilir' }
+if ($s['http_proxy'] -and $s['http_proxy'] -ne ':0') { Add-Finding 'High' 'Ag' 'Genel HTTP proxy' $s['http_proxy'] }
+if ($s['global_http_proxy_host']) { Add-Finding 'High' 'Ag' 'Genel HTTP proxy (host)' $s['global_http_proxy_host'] }
+if ($s['private_dns_mode'] -eq 'hostname') { Add-Finding 'Low' 'Ag' 'Ozel DNS' "Sunucu: $($s['private_dns_specifier']) - kendiniz ayarlamadiysaniz kontrol edin" }
+$aov = $s['always_on_vpn_app']
+if ($aov) { Add-Finding 'Medium' 'Ag' 'Her zaman acik VPN' "Uygulama: $aov - tum trafik bu uygulamadan gecer" }
+if ($s['lockscreen.disabled'] -eq '1') { Add-Finding 'High' 'Kilit' 'Ekran kilidi' 'Kapali' }
+$lt = 0; [void][int]::TryParse($s['lock_screen_lock_after_timeout'], [ref]$lt)
+if ($lt -gt 300000) { Add-Finding 'Medium' 'Kilit' 'Otomatik kilit gecikmesi' ("{0} dakika - 'Hemen' ya da en fazla 30 sn onerilir" -f [int]($lt / 60000)) }
+elseif ($lt -gt 60000) { Add-Finding 'Low' 'Kilit' 'Otomatik kilit gecikmesi' ("{0} dakika" -f [math]::Round($lt / 60000, 1)) }
+if ($s['mock_location_app']) { Add-Finding 'High' 'Konum' 'Sahte konum uygulamasi (gelistirici)' $s['mock_location_app'] }
+
+# ================= 3. Packages
+Write-Host "[3/9] Paketler ve kaynaklari..."
+$sysSet = @{}; foreach ($l in (Sh 'pm list packages -s')) { $sysSet[($l -replace '^package:', '').Trim()] = 1 }
+$rows = foreach ($l in (Sh 'pm list packages -f -i -U')) {
+  if ($l -match '^package:(.+)=([^=\s]+)\s+installer=(\S*)\s+uid:(\d+)') {
+    [pscustomobject]@{ Path = $matches[1]; Pkg = $matches[2]; Installer = $matches[3]; Uid = [int]$matches[4]; Sys = $sysSet.ContainsKey($matches[2]) } } }
+$rows | Export-Csv (Join-Path $OutDir 'raw\packages.csv') -NoTypeInformation -Encoding utf8
+$third = @($rows | Where-Object { -not $_.Sys })
+$launcher = @{}; foreach ($l in (Sh 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER')) { if ($l -match '^\s*([\w\.]+)/') { $launcher[$matches[1]] = 1 } }
+Add-Finding 'Info' 'Paket' 'Paket sayilari' "toplam=$($rows.Count) sistem=$($sysSet.Count) ucuncu-taraf=$($third.Count)"
+foreach ($r in $rows) {
+  if ($r.Pkg -match $stalker) { Add-Finding 'High' 'Casus' $r.Pkg "Bilinen takip/casus yazilim adi | installer=$($r.Installer)" }
+  if (-not $r.Sys -and $r.Uid -lt 10000) { Add-Finding 'High' 'Yetki' $r.Pkg "Sistem disi paket sistem UID'si ile calisiyor (uid=$($r.Uid))" }
+  if ($r.Sys -and $r.Path -like '/data/*' -and $r.Installer -and $r.Installer -ne 'null' -and $r.Installer -notin $trustedInstallers -and $r.Installer -ne $r.Pkg -and $r.Installer -notmatch $vendor) {
+    Add-Finding 'Medium' 'SistemUygulamasi' $r.Pkg "Sistem uygulamasi beklenmeyen kaynaktan guncellenmis: $($r.Installer)" }
+}
+# per third-party app detail
+$danger = 'READ_SMS','RECEIVE_SMS','SEND_SMS','READ_CALL_LOG','PROCESS_OUTGOING_CALLS','RECORD_AUDIO','CAMERA','ACCESS_BACKGROUND_LOCATION','ACCESS_FINE_LOCATION','READ_CONTACTS','READ_PHONE_STATE','BODY_SENSORS'
+$detail = New-Object System.Collections.ArrayList
+$i = 0
+foreach ($r in $third) {
+  $i++; if ($i % 15 -eq 0) { Write-Host "      $i / $($third.Count)" }
+  $d = ShS "dumpsys package $($r.Pkg)"
+  $granted = @([regex]::Matches($d, 'android\.permission\.([A-Z_]+): granted=true') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+  $dang = @($granted | Where-Object { $_ -in $danger })
+  $first = ([regex]::Match($d, 'firstInstallTime=(\S+ \S+)')).Groups[1].Value
+  $ver = ([regex]::Match($d, 'versionName=(\S+)')).Groups[1].Value
+  $origin = if ($r.Pkg -like 'org.chromium.webapk.*') { 'webapk' } elseif ($r.Installer -in $trustedInstallers) { 'magaza' } elseif ($r.Installer -in $sideloadInstallers) { 'APK' } elseif (-not $r.Installer -or $r.Installer -eq 'null') { 'bilinmiyor' } else { "baska-magaza:$($r.Installer)" }
+  $noIcon = -not $launcher.ContainsKey($r.Pkg)
+  [void]$detail.Add([pscustomobject]@{ Pkg = $r.Pkg; Version = $ver; Origin = $origin; Installer = $r.Installer; FirstInstall = $first; NoIcon = $noIcon; Dangerous = ($dang -join ',') })
+  $risky = @($dang | Where-Object { $_ -in 'READ_SMS','RECEIVE_SMS','SEND_SMS','READ_CALL_LOG','PROCESS_OUTGOING_CALLS','RECORD_AUDIO','ACCESS_BACKGROUND_LOCATION' })
+  if ($origin -eq 'APK' -or $origin -like 'baska-magaza*') {
+    $sev = if ($risky) { 'High' } else { 'Medium' }
+    Add-Finding $sev 'Kaynak' $r.Pkg "Magaza disi kurulum ($origin) | kurulum $first | v$ver$(if ($dang) { ' | izinler: ' + ($dang -join ',') })" }
+  elseif ($origin -eq 'bilinmiyor') { Add-Finding 'Low' 'Kaynak' $r.Pkg "Kurulum kaynagi kayitli degil (onyuklu ya da eski telefondan aktarilmis olabilir) | kurulum $first" }
+  if ($noIcon -and $r.Pkg -notlike 'org.chromium.webapk.*') { Add-Finding 'Medium' 'Gizli' $r.Pkg "Uygulama cekmecesinde simgesi yok | kaynak=$origin$(if ($dang) { ' | izinler: ' + ($dang -join ',') })" }
+  if ($r.Pkg -match $masq) { Add-Finding 'Medium' 'Taklit' $r.Pkg 'Paket adi sistem bileseni gibi gorunuyor ama sistem uygulamasi degil' }
+}
+$detail | Export-Csv (Join-Path $OutDir 'raw\thirdparty.csv') -NoTypeInformation -Encoding utf8
+
+# ================= 4. High-power capabilities
+Write-Host "[4/9] Yuksek yetkiler (erisilebilirlik, bildirim, klavye, yonetici)..."
+foreach ($c in ($s['enabled_accessibility_services'] -split ':' | Where-Object { $_ })) { $pk = PkgOf $c
+  $sev = if ($pk -match $vendor) { 'Info' } else { 'High' }
+  Add-Finding $sev 'Erisilebilirlik' $pk "Erisilebilirlik hizmeti ACIK: ekrani okuyabilir, dokunuslari taklit edebilir | $c" }
+foreach ($c in ($s['enabled_notification_listeners'] -split ':' | Where-Object { $_ })) { $pk = PkgOf $c
+  if ($pk -notmatch $vendor) { Add-Finding 'Medium' 'Bildirim' $pk 'Tum bildirimleri (SMS kodlari dahil) okuyabilir' } }
+foreach ($c in ($s['enabled_input_methods'] -split ':' | Where-Object { $_ })) { $pk = PkgOf (($c -split ';')[0])
+  if ($pk -notmatch $vendor) { Add-Finding 'Medium' 'Klavye' $pk "Ucuncu taraf klavye: yazdiginiz her seyi gorur$(if ((PkgOf $s['default_input_method']) -eq $pk) { ' (VARSAYILAN)' })" } }
+$dp = Sh 'dumpsys device_policy'; Raw 'device_policy' $dp
+$admins = @($dp | ForEach-Object { [regex]::Matches($_, 'ComponentInfo\{([^/}]+)/') | ForEach-Object { $_.Groups[1].Value } } | Sort-Object -Unique)
+foreach ($a in $admins) { $sev = if ($a -match $vendor) { 'Info' } else { 'High' }; Add-Finding $sev 'Yonetici' $a 'Aktif cihaz yoneticisi: kaldirilmayi engelleyebilir, ekrani kilitleyebilir, veriyi silebilir' }
+if ($dp -match 'Device Owner' -and ($dp -join "`n") -match 'Device Owner:\s*\n?\s*admin=') { Add-Finding 'High' 'Yonetici' 'Device Owner' 'Cihaz bir kurum/uygulama tarafindan tam yonetiliyor (MDM)' }
+foreach ($u in (Sh 'pm list users')) { if ($u -match 'UserInfo\{(\d+):([^:]*):') { if ($matches[1] -ne '0' -and $matches[1] -ne '150' -and $matches[1] -ne '95') { Add-Finding 'Low' 'Kullanici' "Ek kullanici/profil $($matches[1])" ($u.Trim()) } } }
+
+# ================= 5. Default roles & special app ops
+Write-Host "[5/9] Varsayilan roller ve ozel izinler..."
+$roleSev = @{ SMS = 'Medium'; DIALER = 'Medium'; CALL_REDIRECTION = 'High'; CALL_SCREENING = 'Medium'; ASSISTANT = 'Medium'; HOME = 'Low'; BROWSER = 'Info' }
+foreach ($role in $roleSev.Keys) {
+  foreach ($h in (Sh "cmd role get-role-holders android.app.role.$role")) { $h = $h.Trim(); if ($h -and $h -notmatch $vendor) {
+    Add-Finding $roleSev[$role] 'Rol' "$role = $h" 'Varsayilan rol ucuncu taraf uygulamada' } } }
+foreach ($c in (@($s['autofill_service']) + ($s['credential_service'] -split ':') | Where-Object { $_ })) { $pk = PkgOf $c
+  if ($pk -notmatch $vendor) { Add-Finding 'Low' 'Sifre' $pk 'Otomatik doldurma/sifre yoneticisi - taniyorsaniz sorun yok' } }
+$opSev = @{ MOCK_LOCATION = 'High'; REQUEST_INSTALL_PACKAGES = 'Low'; SYSTEM_ALERT_WINDOW = 'Low'; GET_USAGE_STATS = 'Low'; MANAGE_EXTERNAL_STORAGE = 'Low'; WRITE_SETTINGS = 'Low' }
+$opTxt = @{ MOCK_LOCATION = 'Sahte konum saglayabilir'; REQUEST_INSTALL_PACKAGES = 'Baska uygulama yukleyebilir'; SYSTEM_ALERT_WINDOW = 'Diger uygulamalarin ustune cizebilir (sahte giris ekrani riski)'; GET_USAGE_STATS = 'Hangi uygulamayi ne zaman kullandiginizi gorur'; MANAGE_EXTERNAL_STORAGE = 'Tum dosyalara erisir'; WRITE_SETTINGS = 'Sistem ayarlarini degistirebilir' }
+foreach ($op in $opSev.Keys) { $hold = @(Sh "appops query-op $op allow" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^No operations' -and $_ -notmatch $vendor })
+  Raw "appop-$op" $hold
+  foreach ($h in $hold) { Add-Finding $opSev[$op] 'OzelIzin' $h "${op}: $($opTxt[$op])" } }
+
+# ================= 6. Network: VPN, hotspot, listeners
+Write-Host "[6/9] Ag: VPN, hotspot, dinleyen portlar..."
+$vpnApps = @(Sh 'cmd package query-services --brief -a android.net.VpnService' | ForEach-Object { if ($_ -match '^\s*([\w\.]+)/') { $matches[1] } } | Sort-Object -Unique)
+foreach ($v in $vpnApps) { if ($v -notmatch $vendor) {
+  $act = (Sh "appops get $v ACTIVATE_VPN") -join ' '
+  $last = if ($act -match 'time=\+([^;\s]+)') { "son kullanim $($matches[1]) once" } else { 'hic etkinlestirilmemis' }
+  Add-Finding 'Low' 'VPN' $v "VPN uygulamasi ($last). Acikken tum trafiginiz bu saglayicidan gecer; ucretsiz/bilinmeyen saglayicilarda risklidir" } }
+$ifaces = (Sh 'ip -o addr show') -join "`n"; Raw 'ifaces' ($ifaces -replace 'inet6? [0-9a-f\.:]+/\d+', 'inet <ip>')
+if ($ifaces -match '\btun\d+') { Add-Finding 'Info' 'VPN' 'VPN su an bagli' 'tun arayuzu aktif' }
+if ($ifaces -match 'ap_br|swlan|softap') { Add-Finding 'Low' 'Ag' 'Mobil hotspot acik' 'Pil tuketir, Wi-Fi konumlandirmasini devre disi birakir (konum kaymasi)' }
+Raw 'listen' (Sh 'ss -tln 2>/dev/null')
+
+# ================= 7. Accounts & sign-in health
+Write-Host "[7/9] Hesaplar ve oturum sagligi..."
+$acc = Sh 'dumpsys account'
+$types = @($acc | ForEach-Object { if ($_ -match 'Account \{name=.*?, type=([^\}]+)\}') { $matches[1] } }) | Group-Object | Sort-Object Count -Descending
+Raw 'accounts' ($types | ForEach-Object { "$($_.Count) $($_.Name)" })
+Add-Finding 'Info' 'Hesap' 'Hesap turleri' (($types | ForEach-Object { "$($_.Name)x$($_.Count)" }) -join ', ')
+$lc = Sh 'logcat -d -t 4000'
+$bad = @($lc | Where-Object { $_ -match 'BAD_AUTHENTICATION|BadAuthentication' }).Count
+if ($bad -ge 5) { Add-Finding 'Medium' 'Hesap' 'Google oturum hatasi dongusu' "Son gunluk penceresinde $bad BAD_AUTHENTICATION. Bir Google hesabinin oturumu gecersiz: Play Hizmetleri islemciyi/pili yorar, Haritalar/konum paylasimi bozulur. Hesaba yeniden giris yapin ya da hesabi kaldirin." }
+$nt = Sh 'dumpsys notification --noredact'
+foreach ($t in ($nt | Where-Object { $_ -match 'android\.(title|text)=' -and $_ -match '(?i)oturum a|hesapta i|sign.?in required|account action|yeni oturum|new sign.?in|g.venlik uyar|security alert' } | ForEach-Object { ($_ -replace '^.*android\.(title|text)=\w*\s*\(?', '' -replace '\)\s*$', '').Trim() } | Sort-Object -Unique)) {
+  $sev = if ($t -match '(?i)yeni oturum|new sign') { 'Medium' } else { 'Medium' }
+  Add-Finding $sev 'Hesap' 'Bekleyen hesap bildirimi' "$t - telefonda bildirime dokunup inceleyin" }
+$cs = Sh 'dumpsys content'; $authErr = @($cs | Where-Object { $_ -match 'authentication-error' }).Count
+if ($authErr -gt 0) { Add-Finding 'Low' 'Hesap' 'Esitleme kimlik hatalari' "$authErr kayit (rehber/takvim/gmail esitlemesi basarisiz)" }
+
+# ================= 8. Third-party background location / battery whitelist
+Write-Host "[8/9] Arka plan konum ve pil muafiyetleri..."
+$bgLoc = @($detail | Where-Object { $_.Dangerous -match 'ACCESS_BACKGROUND_LOCATION' } | ForEach-Object { $_.Pkg })
+if ($bgLoc) { Add-Finding 'Info' 'Konum' 'Arka planda konum alabilen ucuncu taraf uygulamalar' ($bgLoc -join ', ') }
+$wl = @(Sh 'dumpsys deviceidle whitelist' | Where-Object { $_ -match '^user,' } | ForEach-Object { ($_ -split ',')[1] } | Where-Object { $_ -notmatch $vendor })
+if ($wl) { Add-Finding 'Info' 'Pil' 'Pil optimizasyonundan muaf ucuncu taraf uygulamalar' ($wl -join ', ') }
+
+# ================= 9. Performance / health (optional)
+if ($Perf) {
+  Write-Host "[9/9] Pil, isi ve performans..."
+  $bat = Sh 'dumpsys battery'; Raw 'battery' $bat
+  $lvl = ([regex]::Match(($bat -join "`n"), '(?m)^\s*level:\s*(\d+)')).Groups[1].Value
+  $asoc = ([regex]::Match(($bat -join "`n"), 'mSavedBatteryAsoc:\s*\[(\d+)\]')).Groups[1].Value
+  $temp = ([regex]::Match(($bat -join "`n"), '(?m)^\s*temperature:\s*(\d+)')).Groups[1].Value
+  Add-Finding 'Info' 'Pil' 'Pil durumu' "seviye %$lvl | saglik %$asoc | sicaklik $([math]::Round([int]$temp / 10, 1)) C"
+  if ($asoc -and [int]$asoc -lt 80) { Add-Finding 'Medium' 'Pil' 'Pil sagligi dusuk' "%$asoc - pil degisimi dusunulebilir" }
+  $th = Sh 'dumpsys thermalservice'; Raw 'thermal' $th
+  $ts = ([regex]::Match(($th -join "`n"), 'Thermal Status:\s*(\d)')).Groups[1].Value
+  $skin = ($th | Where-Object { $_ -match 'mName=SKIN' } | Select-Object -Last 1) -replace '.*mValue=([\d\.]+).*', '$1'
+  if ($ts -and [int]$ts -ge 2) { Add-Finding 'Medium' 'Isi' 'Telefon isinmis' "Isi durumu $ts, kasa $skin C - islemci kisilir, takilma olur" }
+  $up = (ShS 'cat /proc/uptime').Split(' ')[0]; $days = [math]::Round([double]$up / 86400, 1)
+  if ($days -ge 3) { Add-Finding 'Low' 'Performans' 'Uzun suredir yeniden baslatilmadi' "$days gun" }
+  $mem = ShS 'cat /proc/meminfo'
+  $mt = [double]([regex]::Match($mem, 'MemTotal:\s+(\d+)')).Groups[1].Value; $ma = [double]([regex]::Match($mem, 'MemAvailable:\s+(\d+)')).Groups[1].Value
+  $st = [double]([regex]::Match($mem, 'SwapTotal:\s+(\d+)')).Groups[1].Value; $sf = [double]([regex]::Match($mem, 'SwapFree:\s+(\d+)')).Groups[1].Value
+  Add-Finding 'Info' 'Bellek' 'RAM' ("bos {0:N1}/{1:N1} GB | takas kullanimi {2:N1} GB" -f ($ma / 1MB), ($mt / 1MB), (($st - $sf) / 1MB))
+  if ($mt -gt 0 -and $ma / $mt -lt 0.12) { Add-Finding 'Low' 'Bellek' 'Bellek baskisi' 'Bos RAM %12 altinda: arka plandaki uygulamalari kapatin / derin uykuya alin' }
+  $cpu = Sh 'dumpsys cpuinfo'; Raw 'cpuinfo' $cpu
+  $topCpu = @($cpu | Where-Object { $_ -match '^\s*[\d\.]+%\s+\d+/' } | Select-Object -First 8 | ForEach-Object { ($_.Trim() -replace ':.*$', '') })
+  Add-Finding 'Info' 'Performans' 'En cok islemci kullananlar' ($topCpu -join ' | ')
+  $gms = $cpu | Where-Object { $_ -match '^\s*([\d\.]+)%\s+\d+/com\.google\.android\.gms:' } | Select-Object -First 1
+  if ($gms -and [double](($gms.Trim() -split '%')[0]) -ge 15) { Add-Finding 'Low' 'Performans' 'Google Play Hizmetleri yuksek islemci' "$(($gms.Trim() -split ':')[0]) - genelde bozuk hesap oturumu ya da esitleme dongusu" }
+  $mi = Sh 'dumpsys meminfo'; $start = ($mi | Select-String 'Total PSS by process' | Select-Object -First 1).LineNumber
+  if ($start) { Add-Finding 'Info' 'Bellek' 'En cok RAM kullananlar' ((($mi | Select-Object -Skip $start -First 8) | ForEach-Object { ($_.Trim() -replace '\s*\(pid.*$', '') }) -join ' | ') }
+} else { Write-Host "[9/9] Performans atlandi (-Perf ile acilir)" }
+
+# ================= Output
+$order = @{ High = 0; Medium = 1; Low = 2; Info = 3 }
+$sorted = $findings | Sort-Object { $order[$_.Severity] }, Category, Item
+$sorted | ConvertTo-Json -Depth 3 | Out-File (Join-Path $OutDir 'findings.json') -Encoding utf8
+$cnt = @{}; foreach ($k in 'High', 'Medium', 'Low', 'Info') { $cnt[$k] = @($sorted | Where-Object Severity -eq $k).Count }
+$rep = New-Object System.Collections.ArrayList
+[void]$rep.Add("TELEFON TEHDIT TARAMASI - $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
+[void]$rep.Add("Cihaz: $($p['ro.product.model'])  Android $($p['ro.build.version.release'])  yama $($p['ro.build.version.security_patch'])")
+[void]$rep.Add("Yuksek=$($cnt.High)  Orta=$($cnt.Medium)  Dusuk=$($cnt.Low)  Bilgi=$($cnt.Info)")
+[void]$rep.Add("Not: Salt-okunur. Root olmadan uygulama ici veriler, kullanici sertifikalari ve sistem dosyalari okunamaz.")
+foreach ($sev in 'High', 'Medium', 'Low', 'Info') { $g = @($sorted | Where-Object Severity -eq $sev); if ($g) { [void]$rep.Add(""); [void]$rep.Add("== $sev ($($g.Count))"); foreach ($f in $g) { [void]$rep.Add("[$($f.Category)] $($f.Item)"); [void]$rep.Add("    $($f.Detail)") } } }
+$rep | Out-File (Join-Path $OutDir 'rapor.txt') -Encoding utf8
+Write-Host ("Bitti. Yuksek={0} Orta={1} Dusuk={2} Bilgi={3}" -f $cnt.High, $cnt.Medium, $cnt.Low, $cnt.Info) -ForegroundColor Green
+Write-Host "Rapor: $(Join-Path $OutDir 'rapor.txt')"

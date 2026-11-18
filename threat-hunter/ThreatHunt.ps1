@@ -1,0 +1,209 @@
+﻿# ThreatHunt.ps1 - Read-only heuristic threat hunting for Windows.
+# Changes NOTHING on the system. Outputs JSON + text findings.
+# Usage: powershell -ExecutionPolicy Bypass -File ThreatHunt.ps1 [-OutDir <dir>]
+param([string]$OutDir = (Join-Path $PSScriptRoot "scan-results"))
+
+$ErrorActionPreference = 'SilentlyContinue'
+# Turkish locale breaks case-insensitive matching (I/Ä±). Force invariant culture.
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
+[Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::InvariantCulture
+New-Item -ItemType Directory -Force $OutDir | Out-Null
+$findings = New-Object System.Collections.ArrayList
+$sigCache = @{}
+
+function Add-Finding($sev, $cat, $item, $detail) {
+    [void]$findings.Add([pscustomobject]@{Severity=$sev; Category=$cat; Item=$item; Detail=$detail})
+}
+function Get-Sig($path) {
+    if (-not $path) { return 'NoAccess' }
+    $path = $path -replace '^\\\\\?\\',''
+    if ( -not (Test-Path -LiteralPath $path)) { return 'Missing' }
+    if ($sigCache.ContainsKey($path)) { return $sigCache[$path] }
+    $s = Get-AuthenticodeSignature -LiteralPath $path
+    $r = if ($s.Status -eq 'Valid') { "Valid:" + ($s.SignerCertificate.Subject -replace '^CN=([^,]+).*','$1') } else { [string]$s.Status }
+    $sigCache[$path] = $r; return $r
+}
+function Get-ExePath($cmd) {
+    if (-not $cmd) { return $null }
+    $c = [Environment]::ExpandEnvironmentVariables($cmd.Trim())
+    if ($c -match '^"([^"]+)"') { return $matches[1] }
+    if ($c -match '^(.+?\.(exe|dll|bat|cmd|ps1|vbs|js|scr|com))\b') { return $matches[1] }
+    return ($c -split ' ')[0]
+}
+$userWritable = '\\(AppData|Temp|Users\\Public|ProgramData|Downloads|Desktop)\\'
+$suspStrong = '(?i)(-enc(odedcommand)?\s|frombase64string|downloadstring|invoke-expression|\biex\b|bitsadmin|certutil.+-urlcache|regsvr32.+/i:http|rundll32.+javascript|curl.+\|\s*(sh|iex)|powershell.+http)'
+$suspCmd = '(?i)(-enc(odedcommand)?\s|frombase64string|downloadstring|invoke-expression|\biex\b|bitsadmin|certutil.+-urlcache|mshta|regsvr32.+/i:http|rundll32.+javascript|wscript|cscript|-w(indowstyle)?\s+hidden|-nop\b|curl.+\|\s*(sh|iex)|powershell.+http)'
+
+function Check-Entry($cat, $name, $cmd) {
+    $exe = Get-ExePath $cmd
+    $sig = Get-Sig $exe
+    $sev = 'Info'; $why = @()
+    if ($cmd -match $suspCmd) { $sev = 'High'; $why += 'suspicious command pattern' }
+    if ($exe -match $userWritable -and $sig -notlike 'Valid*') { if ($sev -ne 'High') { $sev = 'Medium' }; $why += 'unsigned binary in user-writable path' }
+    elseif ($sig -notlike 'Valid*' -and $sig -ne 'Missing') { if ($sev -eq 'Info') { $sev = 'Low' }; $why += "signature: $sig" }
+    if ($sig -eq 'Missing' -and $exe) { if ($sev -eq 'Info') { $sev = 'Low' }; $why += 'target file missing (orphan)' }
+    Add-Finding $sev $cat $name ("$cmd | sig=$sig" + $(if ($why) { " | " + ($why -join '; ') }))
+}
+
+Write-Host "[1/11] Registry autoruns..."
+$runKeys = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+ 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+ 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run',
+ 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run'
+foreach ($k in $runKeys) {
+    $p = Get-ItemProperty $k
+    if ($p) { $p.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { Check-Entry 'Autorun' "$k\$($_.Name)" ([string]$_.Value) } }
+}
+# Winlogon / IFEO / AppInit hijacks
+$wl = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
+if ($wl.Shell -and $wl.Shell -ne 'explorer.exe') { Add-Finding 'High' 'Hijack' 'Winlogon\Shell' $wl.Shell }
+if ($wl.Userinit -and $wl.Userinit -notmatch '^C:\\Windows\\system32\\userinit\.exe,?$') { Add-Finding 'High' 'Hijack' 'Winlogon\Userinit' $wl.Userinit }
+$ai = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Windows'
+if ($ai.AppInit_DLLs) { Add-Finding 'High' 'Hijack' 'AppInit_DLLs' $ai.AppInit_DLLs }
+Get-ChildItem 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options' | ForEach-Object {
+    $d = (Get-ItemProperty $_.PSPath).Debugger
+    if ($d) { Add-Finding 'High' 'Hijack' "IFEO\$($_.PSChildName)" "Debugger=$d" }
+    $sp = Get-ItemProperty (Join-Path 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\SilentProcessExit' $_.PSChildName)
+    if ($sp.MonitorProcess) { Add-Finding 'High' 'Hijack' "SilentProcessExit\$($_.PSChildName)" $sp.MonitorProcess }
+}
+
+Write-Host "[2/11] Startup folders..."
+$startDirs = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
+foreach ($d in $startDirs) { Get-ChildItem $d -File | Where-Object Name -ne 'desktop.ini' | ForEach-Object {
+    $t = $_.FullName
+    if ($_.Extension -eq '.lnk') { $t = (New-Object -ComObject WScript.Shell).CreateShortcut($_.FullName); $t = "$($t.TargetPath) $($t.Arguments)" }
+    Check-Entry 'StartupFolder' $_.FullName $t } }
+
+Write-Host "[3/11] Scheduled tasks..."
+Get-ScheduledTask | Where-Object { $_.State -ne 'Disabled' } | ForEach-Object {
+    $t = $_
+    foreach ($a in $t.Actions) {
+        if (-not $a.Execute) { continue }
+        $cmd = "$($a.Execute) $($a.Arguments)"
+        $isMs = $t.TaskPath -like '\Microsoft\*'
+        $exe = Get-ExePath $cmd; $sig = Get-Sig $exe
+        if ($isMs -and $sig -like 'Valid:Microsoft*' -and $cmd -notmatch $suspStrong) { continue }
+        Check-Entry 'ScheduledTask' "$($t.TaskPath)$($t.TaskName)" $cmd
+    }
+}
+
+Write-Host "[4/11] Services & drivers..."
+Get-CimInstance Win32_Service | ForEach-Object {
+    $exe = Get-ExePath $_.PathName
+    $sig = Get-Sig $exe
+    if ($sig -eq 'NoAccess' -or ($sig -like 'Valid:Microsoft*' -and $_.PathName -notmatch $suspCmd)) { return }
+    if ($sig -eq 'Missing') { Add-Finding 'Low' 'Service' "$($_.Name) [$($_.State)/$($_.StartMode)]" "Orphan service, binary missing: $($_.PathName)"; return }
+    $sev = if ($_.PathName -match $suspCmd) { 'High' } elseif ($exe -match $userWritable -and $sig -notlike 'Valid*') { 'High' } elseif ($sig -notlike 'Valid*') { 'Medium' } else { 'Info' }
+    if ($_.PathName -notmatch '^"' -and $_.PathName -match '^[^"]*\s[^"]*\.exe' -and $_.PathName -notmatch '^C:\\Windows\\') { Add-Finding 'Low' 'Service' $_.Name "Unquoted path with spaces: $($_.PathName)" }
+    Add-Finding $sev 'Service' "$($_.Name) [$($_.State)/$($_.StartMode)]" "$($_.PathName) | sig=$sig"
+}
+Get-CimInstance Win32_SystemDriver | Where-Object State -eq 'Running' | ForEach-Object {
+    $p = $_.PathName -replace '^\\\?\?\\','' -replace '^\\SystemRoot', $env:windir -replace '^system32', "$env:windir\system32"
+    $sig = Get-Sig $p
+    if ($sig -notlike 'Valid*') { Add-Finding 'High' 'Driver' $_.Name "$p | sig=$sig" }
+}
+
+Write-Host "[5/11] WMI persistence..."
+Get-CimInstance -Namespace root\subscription -ClassName __EventConsumer | ForEach-Object {
+    if ($_.Name -in 'SCM Event Log Consumer') { return }
+    Add-Finding 'High' 'WMI' "$($_.CimClass.CimClassName): $($_.Name)" "$($_.CommandLineTemplate)$($_.ScriptText)"
+}
+
+Write-Host "[6/11] Running processes..."
+$procs = Get-CimInstance Win32_Process
+foreach ($p in $procs) {
+    if (-not $p.ExecutablePath) { continue }
+    $sig = Get-Sig $p.ExecutablePath
+    $parent = ($procs | Where-Object ProcessId -eq $p.ParentProcessId).Name
+    if ($p.CommandLine -match $suspCmd) { Add-Finding 'High' 'Process' "$($p.Name) PID $($p.ProcessId) (parent $parent)" $p.CommandLine }
+    elseif ($sig -notlike 'Valid*') {
+        $sev = if ($p.ExecutablePath -match $userWritable) { 'Medium' } else { 'Low' }
+        Add-Finding $sev 'Process' "$($p.Name) PID $($p.ProcessId) (parent $parent)" "$($p.ExecutablePath) | sig=$sig"
+    }
+    # masquerading: system names outside System32
+    if ($p.Name -in 'svchost.exe','lsass.exe','csrss.exe','winlogon.exe','services.exe','smss.exe','explorer.exe','dllhost.exe','conhost.exe' -and
+        ($p.ExecutablePath -replace '^\\\\\?\\','') -notmatch '^C:\\Windows\\(System32|SysWOW64|explorer\.exe)') { Add-Finding 'High' 'Masquerade' "$($p.Name) PID $($p.ProcessId)" $p.ExecutablePath }
+    if ($p.Name -in 'cmd.exe','powershell.exe','pwsh.exe','wscript.exe','cscript.exe','mshta.exe' -and $parent -in 'WINWORD.EXE','EXCEL.EXE','OUTLOOK.EXE','POWERPNT.EXE','AcroRd32.exe') {
+        Add-Finding 'High' 'Process' "$($p.Name) spawned by $parent" $p.CommandLine }
+}
+
+Write-Host "[7/11] Network connections..."
+$pmap = @{}; $procs | ForEach-Object { $pmap[[int]$_.ProcessId] = $_ }
+Get-NetTCPConnection -State Established,Listen | ForEach-Object {
+    $pr = $pmap[[int]$_.OwningProcess]; $path = $pr.ExecutablePath; $sig = Get-Sig $path; if ($sig -eq 'NoAccess') { $sig = 'Valid:(protected system process)' }
+    $remote = $_.RemoteAddress
+    $isPrivate = $remote -match '^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1|0\.0\.0\.0|::$|fe80)'
+    if ($_.State -eq 'Listen' -and $_.LocalAddress -in '0.0.0.0','::' -and $sig -notlike 'Valid*') {
+        Add-Finding 'Medium' 'Network' "LISTEN :$($_.LocalPort) by $($pr.Name)" "$path | sig=$sig" }
+    elseif ($_.State -eq 'Established' -and -not $isPrivate) {
+        $sev = if ($sig -notlike 'Valid*') { 'Medium' } else { 'Info' }
+        if ($_.RemotePort -in 4444,1337,31337,6667,6666,5555,8888,9001,9050) { $sev = 'High' }
+        Add-Finding $sev 'Network' "$($pr.Name) -> ${remote}:$($_.RemotePort)" "$path | sig=$sig" }
+}
+
+Write-Host "[8/11] Recent executables in user-writable locations..."
+$cut = (Get-Date).AddDays(-30)
+$dirs = "$env:TEMP","$env:APPDATA","$env:LOCALAPPDATA\Temp","$env:PUBLIC","$env:USERPROFILE\Downloads","C:\ProgramData"
+foreach ($d in $dirs) {
+    Get-ChildItem $d -Recurse -File -Force -Include *.exe,*.dll,*.scr,*.ps1,*.vbs,*.js,*.hta,*.bat,*.cmd,*.jar -ErrorAction SilentlyContinue |
+      Where-Object { $_.LastWriteTime -gt $cut -and $_.Length -lt 100MB -and $_.FullName -notmatch '\\(node_modules|\.git|Packages\\Microsoft|Claude|claude|Microsoft\\Teams)\\' } |
+      Select-Object -First 400 | ForEach-Object {
+        $sig = if ($_.Extension -in '.exe','.dll','.scr') { Get-Sig $_.FullName } else { 'script' }
+        if ($sig -like 'Valid*') { return }
+        $ads = Get-Item -LiteralPath $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue
+        $sev = if ($_.Extension -in '.scr','.hta','.vbs') { 'Medium' } elseif ($_.Attributes -match 'Hidden') { 'Medium' } else { 'Low' }
+        Add-Finding $sev 'RecentFile' $_.FullName "modified $($_.LastWriteTime) | sig=$sig | fromInternet=$([bool]$ads)"
+      }
+}
+
+Write-Host "[9/11] Defender & security posture..."
+$mp = Get-MpComputerStatus
+if ($mp) {
+    if (-not $mp.RealTimeProtectionEnabled) { Add-Finding 'High' 'Posture' 'Defender real-time protection' 'DISABLED' }
+    if ($mp.AntivirusSignatureAge -gt 7) { Add-Finding 'Medium' 'Posture' 'Defender signatures' "$($mp.AntivirusSignatureAge) days old" }
+    Add-Finding 'Info' 'Posture' 'Defender' "RTP=$($mp.RealTimeProtectionEnabled) Tamper=$($mp.IsTamperProtected) LastQuick=$($mp.QuickScanEndTime) LastFull=$($mp.FullScanEndTime)"
+}
+$pref = Get-MpPreference
+foreach ($x in @($pref.ExclusionPath) + @($pref.ExclusionProcess) + @($pref.ExclusionExtension)) { if ($x -and $x -notmatch 'N/A') { Add-Finding 'Medium' 'Posture' 'Defender exclusion' $x } }
+Get-MpThreatDetection | Select-Object -First 50 | ForEach-Object {
+    $n = (Get-MpThreat | Where-Object ThreatID -eq $_.ThreatID).ThreatName
+    Add-Finding 'High' 'DefenderHistory' "$n" "$($_.InitialDetectionTime) | $($_.Resources -join ', ') | action=$($_.ActionSuccess)" }
+Get-NetFirewallProfile | Where-Object { -not $_.Enabled } | ForEach-Object { Add-Finding 'High' 'Posture' "Firewall $($_.Name)" 'DISABLED' }
+$uac = (Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
+if ($uac -eq 0) { Add-Finding 'High' 'Posture' 'UAC' 'DISABLED' }
+$rdp = (Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server').fDenyTSConnections
+if ($rdp -eq 0) { Add-Finding 'Medium' 'Posture' 'RDP' 'Remote Desktop ENABLED' }
+
+Write-Host "[10/11] Hosts, proxy, DNS, accounts..."
+Get-Content "$env:windir\System32\drivers\etc\hosts" | Where-Object { $_ -match '^\s*\d' -and $_ -notmatch '^\s*(127\.0\.0\.1|::1)\s+localhost' } | ForEach-Object { Add-Finding 'Medium' 'Hosts' 'hosts entry' $_ }
+$ie = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+if ($ie.ProxyEnable -eq 1) { Add-Finding 'Medium' 'Proxy' 'User proxy' $ie.ProxyServer }
+if ($ie.AutoConfigURL) { Add-Finding 'Medium' 'Proxy' 'PAC URL' $ie.AutoConfigURL }
+Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object ServerAddresses | ForEach-Object { Add-Finding 'Info' 'DNS' $_.InterfaceAlias ($_.ServerAddresses -join ', ') }
+Get-LocalUser | Where-Object Enabled | ForEach-Object { Add-Finding 'Info' 'Account' $_.Name "LastLogon=$($_.LastLogon) Created? PasswordLastSet=$($_.PasswordLastSet)" }
+(Get-LocalGroupMember -SID 'S-1-5-32-544') | ForEach-Object { Add-Finding 'Info' 'Account' "Administrators member" $_.Name }
+Get-ChildItem 'Cert:\CurrentUser\Root','Cert:\LocalMachine\Root' | Where-Object { $_.NotBefore -gt (Get-Date).AddDays(-90) } | ForEach-Object { Add-Finding 'Medium' 'RootCert' $_.Subject "Added/issued recently: $($_.NotBefore) thumb=$($_.Thumbprint)" }
+
+Write-Host "[11/11] Browser extensions & PowerShell history..."
+$extRoots = "$env:LOCALAPPDATA\Google\Chrome\User Data","$env:LOCALAPPDATA\Microsoft\Edge\User Data","$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\User Data"
+foreach ($r in $extRoots) { Get-ChildItem "$r\*\Extensions\*\*\manifest.json" | ForEach-Object {
+    $m = Get-Content $_.FullName -Raw | ConvertFrom-Json
+    $perms = (@($m.permissions) + @($m.host_permissions)) -join ','
+    $sev = if ($perms -match '<all_urls>|\*://\*/\*|webRequest|nativeMessaging|debugger|cookies') { 'Low' } else { 'Info' }
+    Add-Finding $sev 'BrowserExt' "$($m.name) [$($_.Directory.Parent.Name)]" "perms=$perms" } }
+$hist = "$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"
+if (Test-Path $hist) { Select-String -Path $hist -Pattern $suspCmd | Select-Object -Last 20 | ForEach-Object { Add-Finding 'Medium' 'PSHistory' "line $($_.LineNumber)" $_.Line } }
+# Security log: new services / failed logons (needs admin; silently skipped otherwise)
+Get-WinEvent -FilterHashtable @{LogName='System'; Id=7045; StartTime=(Get-Date).AddDays(-30)} -MaxEvents 30 | ForEach-Object { Add-Finding 'Low' 'EventLog' 'New service installed' "$($_.TimeCreated) $($_.Properties[0].Value) -> $($_.Properties[1].Value)" }
+$fail = (Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625; StartTime=(Get-Date).AddDays(-7)} -MaxEvents 500).Count
+if ($fail -gt 20) { Add-Finding 'Medium' 'EventLog' 'Failed logons (7d)' "$fail" }
+
+$order = @{High=0;Medium=1;Low=2;Info=3}
+$sorted = $findings | Sort-Object { $order[$_.Severity] }, Category
+$sorted | ConvertTo-Json -Depth 3 | Out-File (Join-Path $OutDir 'findings.json') -Encoding utf8
+$sorted | Format-Table -AutoSize -Wrap | Out-String -Width 400 | Out-File (Join-Path $OutDir 'findings.txt') -Encoding utf8
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+Write-Host ("Done. Admin={0}  High={1} Medium={2} Low={3} Info={4}" -f $isAdmin, ($sorted|? Severity -eq High).Count, ($sorted|? Severity -eq Medium).Count, ($sorted|? Severity -eq Low).Count, ($sorted|? Severity -eq Info).Count)
+Write-Host "Results: $OutDir"
+
+

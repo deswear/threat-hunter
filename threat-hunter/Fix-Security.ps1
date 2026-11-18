@@ -1,0 +1,99 @@
+# Fix-Security.ps1 - Threat-hunter tarama sonuclarina gore guvenlik duzeltmeleri.
+# Yonetici olarak calistirin. Her adim icin onay ister (E/H). Once yedek alir.
+# Geri alma: yedek klasorundeki .reg dosyalarini cift tiklayin; Defender/ozellik ayarlari icin Undo-Security.txt'ye bakin.
+#Requires -RunAsAdministrator
+$ErrorActionPreference = 'Continue'
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
+$bk = Join-Path $env:USERPROFILE ("threat-hunter-yedek\" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Force $bk | Out-Null
+Start-Transcript (Join-Path $bk 'log.txt') | Out-Null
+$undo = Join-Path $bk 'Undo-Security.txt'
+
+function Ask($q) { $a = Read-Host "`n$q [E/H]"; return ($a -match '^(e|y)') }
+function Note($s) { Add-Content $undo $s }
+
+Write-Host "Yedek klasoru: $bk" -ForegroundColor Cyan
+"# Geri alma komutlari (yonetici PowerShell'de calistirin)" | Out-File $undo
+
+# --- Mevcut durumu yedekle ---
+Get-MpPreference | Out-File (Join-Path $bk 'MpPreference-before.txt')
+reg export "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" (Join-Path $bk 'HKCU-Run.reg') /y | Out-Null
+reg export "HKLM\System\CurrentControlSet\Control\Remote Assistance" (Join-Path $bk 'RemoteAssistance.reg') /y | Out-Null
+
+# 1) SMBv1 ozelligi (WannaCry vb. tarafindan istismar edilen eski protokol)
+if ((Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol).State -eq 'Enabled') {
+  if (Ask "1) Eski ve tehlikeli SMBv1 protokolu yuklu. Kaldirilsin mi? (yeniden baslatma gerekir)") {
+    Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart | Out-Null
+    Note "Enable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol"
+    Write-Host "  SMBv1 kaldirildi." -ForegroundColor Green } }
+
+# 2) Defender Ag Korumasi (zararli sitelere/C2 sunucularina baglantiyi engeller)
+if ((Get-MpPreference).EnableNetworkProtection -ne 1) {
+  if (Ask "2) Defender Ag Korumasi kapali. Acilsin mi?") {
+    Set-MpPreference -EnableNetworkProtection Enabled
+    Note "Set-MpPreference -EnableNetworkProtection Disabled"
+    Write-Host "  Ag Korumasi acildi." -ForegroundColor Green } }
+
+# 3) Bulut koruma seviyesi
+if ((Get-MpPreference).CloudBlockLevel -lt 2) {
+  if (Ask "3) Defender bulut engelleme seviyesi 'Varsayilan'. 'Yuksek' yapilsin mi? (yeni/bilinmeyen tehditlere karsi daha agresif)") {
+    Set-MpPreference -CloudBlockLevel High -CloudExtendedTimeout 50
+    Note "Set-MpPreference -CloudBlockLevel Default -CloudExtendedTimeout 0"
+    Write-Host "  Bulut koruma Yuksek." -ForegroundColor Green } }
+
+# 4) Saldiri Yuzeyi Azaltma (ASR) kurallari - antivirusun kacirdigi saldiri tekniklerini engeller
+$asr = [ordered]@{
+ 'BE9BA2D9-53EA-4CDC-84E5-9B1EEEE46550'='E-posta/webmail ile gelen calistirilabilir icerigi engelle'
+ 'D4F940AB-401B-4EFC-AADC-AD5F3C50688A'='Office uygulamalarinin alt surec baslatmasini engelle'
+ '3B576869-A4EC-4529-8536-B80A7769E899'='Office uygulamalarinin calistirilabilir dosya olusturmasini engelle'
+ '75668C1F-73B5-4CF0-BB93-3ECF5CB7CC84'='Office uygulamalarinin baska sureclere kod enjekte etmesini engelle'
+ '5BEB7EFE-FD9A-4556-801D-275E5FFC04CC'='Gizlenmis (obfuscated) betikleri engelle'
+ 'D3E037E1-3EB8-44C8-A917-57927947596D'='JS/VBS ile indirilen dosyalarin calistirilmasini engelle'
+ '9E6C4E1F-7D60-472F-BA1A-A39EF669E4B2'='LSASS uzerinden parola calinmasini engelle'
+ 'E6DB77E5-3DF2-4CF1-B95A-636979351E5B'='WMI olay abonelikleriyle kalicilik kurulmasini engelle'
+ '56A863A9-875E-4185-98A7-B882C64B5CE5'='Bilinen acikli imzali surucu yuklenmesini engelle'
+ 'B2B3F03D-6A65-4F7B-A9C7-1C7EF74A9BA4'='USB uzerinden imzasiz/guvenilmeyen islemleri engelle'
+}
+Write-Host "`n4) Onerilen ASR kurallari:"; $asr.Values | % { "   - $_" }
+if (Ask "Bu ASR kurallari 'Engelle' modunda acilsin mi? (Office makrosu kullaniyorsaniz nadiren mesru islemleri engelleyebilir)") {
+  foreach ($id in $asr.Keys) { Add-MpPreference -AttackSurfaceReductionRules_Ids $id -AttackSurfaceReductionRules_Actions Enabled
+    Note "Remove-MpPreference -AttackSurfaceReductionRules_Ids $id" }
+  Write-Host "  ASR kurallari acildi." -ForegroundColor Green }
+
+# 5) Uzaktan Yardim
+if ((Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Remote Assistance').fAllowToGetHelp -eq 1) {
+  if (Ask "5) Windows Uzaktan Yardim acik (dolandiricilarin sik kullandigi bir yol). Kapatilsin mi?") {
+    Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Remote Assistance' fAllowToGetHelp 0
+    Note "reg import `"$bk\RemoteAssistance.reg`""
+    Write-Host "  Uzaktan Yardim kapatildi." -ForegroundColor Green } }
+
+# 6) Kaldirilmis programlardan kalan oksuz baslangic kayitlari (dosyasi yok)
+$runOrphans = 'Teams','CiscoMeetingDaemon','EADM'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$found = $runOrphans | ? { $v = (Get-ItemProperty $runKey).$_; $v -and -not (Test-Path ([regex]::Match($v,'"([^"]+)"').Groups[1].Value)) }
+if ($found -and (Ask "6) Dosyasi silinmis baslangic kayitlari: $($found -join ', '). Temizlensin mi? (yedek: HKCU-Run.reg)")) {
+  $found | % { Remove-ItemProperty $runKey $_ }; Note "reg import `"$bk\HKCU-Run.reg`""
+  Write-Host "  Temizlendi." -ForegroundColor Green }
+
+# 7) Oksuz hizmetler (programi kaldirilmis, exe yok)
+$svcOrphans = 'EasyAntiCheat','EasyAntiCheat_EOS','EABackgroundService','HuaweiHiSuiteService64.exe'
+$svcFound = $svcOrphans | ? { $s = Get-CimInstance Win32_Service -Filter "Name='$_'"; $s -and -not (Test-Path ([regex]::Match($s.PathName,'"([^"]+)"').Groups[1].Value)) }
+if ($svcFound -and (Ask "7) Exe dosyasi olmayan hizmetler: $($svcFound -join ', '). Silinsin mi? (kayit defteri yedegi alinir)")) {
+  foreach ($s in $svcFound) { reg export "HKLM\SYSTEM\CurrentControlSet\Services\$s" (Join-Path $bk "svc-$s.reg") /y | Out-Null
+    sc.exe delete $s | Out-Null; Note "reg import `"$bk\svc-$s.reg`"  (sonra yeniden baslatin)" }
+  Write-Host "  Hizmetler silindi." -ForegroundColor Green }
+
+# 8) Oksuz Lenovo Vantage gorevleri
+$tasks = @(@{P='\Lenovo\Vantage\Schedule\'; N='NotificationCenter'}, @{P='\Lenovo\Vantage\'; N='StartupFixPlan'})
+$tFound = $tasks | ? { $t = Get-ScheduledTask -TaskPath $_.P -TaskName $_.N -ErrorAction SilentlyContinue
+  $t -and -not (Test-Path (($t.Actions[0].Execute) -replace '\\\\','\')) }
+if ($tFound -and (Ask "8) Dosyasi olmayan Lenovo Vantage gorevleri: $(($tFound | % { $_.N }) -join ', '). Silinsin mi?")) {
+  foreach ($t in $tFound) { Export-ScheduledTask -TaskPath $t.P -TaskName $t.N | Out-File (Join-Path $bk "task-$($t.N).xml")
+    Unregister-ScheduledTask -TaskPath $t.P -TaskName $t.N -Confirm:$false
+    Note "Register-ScheduledTask -Xml (Get-Content `"$bk\task-$($t.N).xml`" -Raw) -TaskName '$($t.N)' -TaskPath '$($t.P)'" }
+  Write-Host "  Gorevler silindi." -ForegroundColor Green }
+
+Stop-Transcript | Out-Null
+Write-Host "`nBitti. Yedek ve geri alma komutlari: $bk" -ForegroundColor Cyan
+Write-Host "SMBv1 kaldirildiysa bilgisayari yeniden baslatin."
+Read-Host "Kapatmak icin Enter"
