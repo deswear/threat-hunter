@@ -238,6 +238,43 @@ if ($Perf) {
   if ($start) { Add-Finding 'Info' 'Bellek' 'En cok RAM kullananlar' ((($mi | Select-Object -Skip $start -First 8) | ForEach-Object { ($_.Trim() -replace '\s*\(pid.*$', '') }) -join ' | ') }
 } else { Write-Host "[9/9] Performans atlandi (-Perf ile acilir)" }
 
+# ================= 10. Radio, location, APK hashes, process cross-check (read-only)
+Write-Host "[10/10] Telsiz, konum, APK ozetleri, surec capraz kontrolu..."
+# 10a. Cellular: forced 2G fallback is a known IMSI-catcher indicator (also happens normally on poor coverage)
+$tel = (Sh 'dumpsys telephony.registry') -join "`n"; Raw 'telephony' ($tel -replace '\d{10,}', '<no>')
+$netTypes = @([regex]::Matches($tel, 'mDataNetworkType=(\d+)') | ForEach-Object { [int]$_.Groups[1].Value } | Select-Object -Unique)
+$twoG = @(1, 2, 4, 16)  # GPRS, EDGE, CDMA 1x, GSM
+if ($netTypes.Count -gt 0 -and (@($netTypes | Where-Object { $_ -notin $twoG }).Count -eq 0)) {
+  Add-Finding 'Medium' 'Telsiz' '2G baglantisi' 'Veri yalnizca 2G uzerinden. Zayif sinyalde normal olabilir; surekli ise sahte baz istasyonu (IMSI yakalayici) belirtisi olabilir.' }
+# 10b. Location: mock providers and GPS vs network disagreement
+$loc = (Sh 'dumpsys location') -join "`n"; Raw 'location' ($loc -replace '-?\d{1,3}\.\d{4,}', '<konum>')
+if ($loc -match 'isMock=true|mock(Provider|Location)[^\n]*true') { Add-Finding 'High' 'Konum' 'Sahte konum saglayicisi aktif' 'Konum verisi test/sahte kaynaktan geliyor olabilir' }
+$lastGps = [regex]::Match($loc, 'gps[^\n]*?([-]?\d{1,3}\.\d{4,})\s*,\s*([-]?\d{1,3}\.\d{4,})')
+$lastNet = [regex]::Match($loc, '(network|fused)[^\n]*?([-]?\d{1,3}\.\d{4,})\s*,\s*([-]?\d{1,3}\.\d{4,})')
+if ($lastGps.Success -and $lastNet.Success) {
+  $g1 = [double]$lastGps.Groups[1].Value; $g2 = [double]$lastGps.Groups[2].Value
+  $n1 = [double]$lastNet.Groups[2].Value; $n2 = [double]$lastNet.Groups[3].Value
+  $km = 6371 * 2 * [math]::Asin([math]::Sqrt([math]::Pow([math]::Sin(($n1 - $g1) * [math]::PI / 360), 2) + [math]::Cos($g1 * [math]::PI / 180) * [math]::Cos($n1 * [math]::PI / 180) * [math]::Pow([math]::Sin(($n2 - $g2) * [math]::PI / 360), 2)))
+  if ($km -gt 5) { Add-Finding 'Medium' 'Konum' 'GPS ile ag konumu farkli' ("Iki kaynak arasinda yaklasik {0:N1} km. Ag konumu yanlis olabilir ya da sahte konum kaynagi olabilir." -f $km) }
+}
+# 10c. Installed third-party APK hashes (recorded for comparison with a known-good baseline; no verdict without one)
+$hashes = New-Object System.Collections.ArrayList
+foreach ($r in $third) {
+  $path = $r.Path
+  $h = (ShS "sha256sum '$path' 2>/dev/null").Trim().Split(' ')[0]
+  [void]$hashes.Add([pscustomobject]@{ Pkg = $r.Pkg; Path = $path; Sha256 = $h })
+}
+$hashes | Export-Csv (Join-Path $OutDir 'raw\apk-sha256.csv') -NoTypeInformation -Encoding utf8
+Add-Finding 'Info' 'Imza' 'APK ozetleri' "$($hashes.Count) ucuncu taraf APK icin SHA-256 kaydedildi (raw\apk-sha256.csv). Dogrulamak icin bilinen-iyi ozetlerle karsilastirin."
+# 10d. Process cross-check: running processes owned by third-party apps that have no launcher icon and hold dangerous permissions
+$ps = Sh 'ps -A -o USER,NAME'; Raw 'processes' $ps
+$runningOwners = @{}
+foreach ($l in $ps) { if ($l -match '^u0_a(\d+)\s+(\S+)') { $runningOwners[[int]$matches[1] + 10000] = $matches[2] } }
+foreach ($r in $detail) {
+  $uidRow = $third | Where-Object { $_.Pkg -eq $r.Pkg } | Select-Object -First 1
+  if ($uidRow -and $runningOwners.ContainsKey($uidRow.Uid) -and $r.NoIcon -and $r.Dangerous) {
+    Add-Finding 'High' 'Surec' $r.Pkg "Simgesiz bir uygulama arka planda calisiyor ve hassas izinleri var: $($r.Dangerous)" }
+}
 # ================= Output
 $order = @{ High = 0; Medium = 1; Low = 2; Info = 3 }
 $sorted = $findings | Sort-Object { $order[$_.Severity] }, Category, Item
