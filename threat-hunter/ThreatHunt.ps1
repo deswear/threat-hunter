@@ -201,12 +201,31 @@ Get-WinEvent -FilterHashtable @{LogName='System'; Id=7045; StartTime=(Get-Date).
 $fail = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625; StartTime=(Get-Date).AddDays(-7)} -MaxEvents 500).Count
 if ($fail -gt 20) { Add-Finding 'Medium' 'EventLog' 'Failed logons (7d)' "$fail" }
 
+function Get-RiskScore($highCount, $medCount, $lowCount) {
+    $rawScore = ([int]$highCount * 25) + ([int]$medCount * 8) + ([int]$lowCount * 2)
+    return [math]::Min(100, [math]::Max(0, $rawScore))
+}
 $order = @{High=0;Medium=1;Low=2;Info=3}
 $sorted = @($findings | Sort-Object { $order[$_.Severity] }, Category)
+$highCnt = @($sorted | Where-Object Severity -eq 'High').Count
+$medCnt = @($sorted | Where-Object Severity -eq 'Medium').Count
+$lowCnt = @($sorted | Where-Object Severity -eq 'Low').Count
+$infoCnt = @($sorted | Where-Object Severity -eq 'Info').Count
+$riskScore = Get-RiskScore $highCnt $medCnt $lowCnt
+$riskLevel = if ($riskScore -ge 70) { 'CRITICAL' } elseif ($riskScore -ge 40) { 'ELEVATED' } elseif ($riskScore -ge 15) { 'LOW' } else { 'CLEAN' }
 ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File (Join-Path $OutDir 'findings.json') -Encoding utf8
 $sorted | Format-Table -AutoSize -Wrap | Out-String -Width 400 | Out-File (Join-Path $OutDir 'findings.txt') -Encoding utf8
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-Write-Host ("Done. Admin={0}  High={1} Medium={2} Low={3} Info={4}" -f $isAdmin, @($sorted|? Severity -eq High).Count, @($sorted|? Severity -eq Medium).Count, @($sorted|? Severity -eq Low).Count, @($sorted|? Severity -eq Info).Count)
+$execSummary = [pscustomobject]@{
+    GeneratedAt = (Get-Date -Format 'o')
+    IsAdmin = [bool]$isAdmin
+    RiskScore = $riskScore
+    RiskLevel = $riskLevel
+    Counts = [pscustomobject]@{ High = $highCnt; Medium = $medCnt; Low = $lowCnt; Info = $infoCnt }
+}
+ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File (Join-Path $OutDir 'summary.json') -Encoding utf8
+$htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$($_.Severity)</td><td>$($_.Category)</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$_.Item))</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$_.Detail))</td></tr>" }) -join "`n"
+$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><title>ThreatHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold}</style></head><body><h1>ThreatHunt Executive Summary</h1><div class='badge'>RiskScore: $riskScore / 100 ($riskLevel) | High: $highCnt | Medium: $medCnt | Low: $lowCnt | Info: $infoCnt</div><table><thead><tr><th>Severity</th><th>Category</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
+$htmlReport | Out-File (Join-Path $OutDir 'summary.html') -Encoding utf8
+Write-Host ("Done. Admin={0}  RiskScore={1}/100 ({2})  High={3} Medium={4} Low={5} Info={6}" -f $isAdmin, $riskScore, $riskLevel, $highCnt, $medCnt, $lowCnt, $infoCnt)
 Write-Host "Results: $OutDir"
-
-

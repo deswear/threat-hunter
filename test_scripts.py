@@ -81,6 +81,16 @@ class ThreatHunterScriptsTest(unittest.TestCase):
         self.assertIn("[10/10]", content)
         self.assertNotIn("[1/9]", content)
 
+    def test_executive_summary_risk_score_and_reports(self):
+        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
+            content = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("function Get-RiskScore($highCount, $medCount, $lowCount)", content, name)
+            self.assertIn("RiskScore = $riskScore", content, name)
+            self.assertIn("RiskLevel = $riskLevel", content, name)
+            self.assertIn("summary.json", content, name)
+            self.assertIn("summary.html", content, name)
+            self.assertIsNotNone(re.search(r"\[math\]::Min\(100,\s*\[math\]::Max\(0,\s*\$rawScore\)\)", content), name)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
