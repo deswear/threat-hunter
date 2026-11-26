@@ -102,6 +102,18 @@ class ThreatHunterScriptsTest(unittest.TestCase):
         phone_content = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
         self.assertIn("T1418", phone_content)
 
+    def test_baseline_snapshot_diffing(self):
+        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
+            content = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("[string]$BaselinePath", content, name)
+            self.assertIn("[switch]$SaveBaseline", content, name)
+            self.assertIn("function Compare-HuntBaseline($currentFindings, $baselineFindings)", content, name)
+            for status in ("NEW", "PERSISTENT", "RESOLVED"):
+                self.assertIn(f"Status = '{status}'", content, f"{name} missing {status}")
+            self.assertIn("baseline-diff.json", content, name)
+            self.assertIn("baseline.json", content, name)
+            self.assertIn("BaselineDiff", content, name)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

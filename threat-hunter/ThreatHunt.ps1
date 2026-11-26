@@ -1,7 +1,11 @@
 # ThreatHunt.ps1 - Read-only heuristic threat hunting for Windows.
 # Changes NOTHING on the system. Outputs JSON + text findings.
-# Usage: powershell -ExecutionPolicy Bypass -File ThreatHunt.ps1 [-OutDir <dir>]
-param([string]$OutDir = (Join-Path $PSScriptRoot "scan-results"))
+# Usage: powershell -ExecutionPolicy Bypass -File ThreatHunt.ps1 [-OutDir <dir>] [-BaselinePath <path>] [-SaveBaseline]
+param(
+    [string]$OutDir = (Join-Path $PSScriptRoot "scan-results"),
+    [string]$BaselinePath = '',
+    [switch]$SaveBaseline
+)
 
 $ErrorActionPreference = 'SilentlyContinue'
 # Turkish locale breaks case-insensitive matching (I/Ä±). Force invariant culture.
@@ -233,6 +237,43 @@ function Get-RiskScore($highCount, $medCount, $lowCount) {
     $rawScore = ([int]$highCount * 25) + ([int]$medCount * 8) + ([int]$lowCount * 2)
     return [math]::Min(100, [math]::Max(0, $rawScore))
 }
+function Compare-HuntBaseline($currentFindings, $baselineFindings) {
+    $currList = @($currentFindings | Where-Object { $_ -ne $null })
+    $baseList = @($baselineFindings | Where-Object { $_ -ne $null })
+    $baseMap = @{}
+    foreach ($b in $baseList) {
+        $k = ("{0}|{1}|{2}" -f [string]$b.Category, [string]$b.Item, [string]$b.Detail).ToLowerInvariant()
+        if (-not $baseMap.ContainsKey($k)) { $baseMap[$k] = $b }
+    }
+    $currMap = @{}
+    $newItems = New-Object System.Collections.ArrayList
+    $persistentItems = New-Object System.Collections.ArrayList
+    $resolvedItems = New-Object System.Collections.ArrayList
+    foreach ($c in $currList) {
+        $k = ("{0}|{1}|{2}" -f [string]$c.Category, [string]$c.Item, [string]$c.Detail).ToLowerInvariant()
+        if (-not $currMap.ContainsKey($k)) { $currMap[$k] = $c }
+        if ($baseMap.ContainsKey($k)) {
+            [void]$persistentItems.Add([pscustomobject]@{ Status = 'PERSISTENT'; Severity = $c.Severity; Category = $c.Category; MitreTechnique = $c.MitreTechnique; Item = $c.Item; Detail = $c.Detail })
+        } else {
+            [void]$newItems.Add([pscustomobject]@{ Status = 'NEW'; Severity = $c.Severity; Category = $c.Category; MitreTechnique = $c.MitreTechnique; Item = $c.Item; Detail = $c.Detail })
+        }
+    }
+    foreach ($b in $baseList) {
+        $k = ("{0}|{1}|{2}" -f [string]$b.Category, [string]$b.Item, [string]$b.Detail).ToLowerInvariant()
+        if (-not $currMap.ContainsKey($k)) {
+            [void]$resolvedItems.Add([pscustomobject]@{ Status = 'RESOLVED'; Severity = $b.Severity; Category = $b.Category; MitreTechnique = $b.MitreTechnique; Item = $b.Item; Detail = $b.Detail })
+        }
+    }
+    return [pscustomobject]@{
+        HasBaseline = ($baseList.Count -gt 0)
+        NewCount = $newItems.Count
+        PersistentCount = $persistentItems.Count
+        ResolvedCount = $resolvedItems.Count
+        New = @($newItems)
+        Persistent = @($persistentItems)
+        Resolved = @($resolvedItems)
+    }
+}
 $order = @{High=0;Medium=1;Low=2;Info=3}
 $sorted = @($findings | Sort-Object { $order[$_.Severity] }, Category)
 $highCnt = @($sorted | Where-Object Severity -eq 'High').Count
@@ -243,17 +284,36 @@ $riskScore = Get-RiskScore $highCnt $medCnt $lowCnt
 $riskLevel = if ($riskScore -ge 70) { 'CRITICAL' } elseif ($riskScore -ge 40) { 'ELEVATED' } elseif ($riskScore -ge 15) { 'LOW' } else { 'CLEAN' }
 ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File (Join-Path $OutDir 'findings.json') -Encoding utf8
 $sorted | Format-Table -AutoSize -Wrap | Out-String -Width 400 | Out-File (Join-Path $OutDir 'findings.txt') -Encoding utf8
+
+$effectiveBaseline = if ($BaselinePath) { $BaselinePath } else { Join-Path $OutDir 'baseline.json' }
+$baselineDiff = $null
+if (Test-Path -LiteralPath $effectiveBaseline) {
+    $baselineRaw = Get-Content -LiteralPath $effectiveBaseline -Raw -Encoding utf8 | ConvertFrom-Json
+    $baselineItems = if ($null -eq $baselineRaw) { @() } else { @($baselineRaw) }
+    $baselineDiff = Compare-HuntBaseline $sorted $baselineItems
+    ConvertTo-Json -InputObject $baselineDiff -Depth 4 | Out-File (Join-Path $OutDir 'baseline-diff.json') -Encoding utf8
+}
+if ($SaveBaseline) {
+    $baseParent = Split-Path -Path $effectiveBaseline -Parent
+    if ($baseParent -and -not (Test-Path -LiteralPath $baseParent)) { New-Item -ItemType Directory -Force -Path $baseParent | Out-Null }
+    ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File $effectiveBaseline -Encoding utf8
+}
+
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$diffSummary = if ($baselineDiff) { [pscustomobject]@{ Compared = $true; New = $baselineDiff.NewCount; Persistent = $baselineDiff.PersistentCount; Resolved = $baselineDiff.ResolvedCount } } else { [pscustomobject]@{ Compared = $false; New = 0; Persistent = 0; Resolved = 0 } }
 $execSummary = [pscustomobject]@{
     GeneratedAt = (Get-Date -Format 'o')
     IsAdmin = [bool]$isAdmin
     RiskScore = $riskScore
     RiskLevel = $riskLevel
     Counts = [pscustomobject]@{ High = $highCnt; Medium = $medCnt; Low = $lowCnt; Info = $infoCnt }
+    BaselineDiff = $diffSummary
 }
 ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File (Join-Path $OutDir 'summary.json') -Encoding utf8
+$diffBanner = if ($baselineDiff) { "<div class='badge'>Baseline Diff: NEW $($baselineDiff.NewCount) | PERSISTENT $($baselineDiff.PersistentCount) | RESOLVED $($baselineDiff.ResolvedCount)</div>" } else { '' }
 $htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$($_.Severity)</td><td>$($_.Category)</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$_.Item))</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$_.Detail))</td></tr>" }) -join "`n"
-$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><title>ThreatHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold}</style></head><body><h1>ThreatHunt Executive Summary</h1><div class='badge'>RiskScore: $riskScore / 100 ($riskLevel) | High: $highCnt | Medium: $medCnt | Low: $lowCnt | Info: $infoCnt</div><table><thead><tr><th>Severity</th><th>Category</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
+$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><title>ThreatHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>ThreatHunt Executive Summary</h1><div class='badge'>RiskScore: $riskScore / 100 ($riskLevel) | High: $highCnt | Medium: $medCnt | Low: $lowCnt | Info: $infoCnt</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
 $htmlReport | Out-File (Join-Path $OutDir 'summary.html') -Encoding utf8
 Write-Host ("Done. Admin={0}  RiskScore={1}/100 ({2})  High={3} Medium={4} Low={5} Info={6}" -f $isAdmin, $riskScore, $riskLevel, $highCnt, $medCnt, $lowCnt, $infoCnt)
+if ($baselineDiff) { Write-Host ("Baseline diff: NEW={0} PERSISTENT={1} RESOLVED={2}" -f $baselineDiff.NewCount, $baselineDiff.PersistentCount, $baselineDiff.ResolvedCount) }
 Write-Host "Results: $OutDir"

@@ -1,12 +1,14 @@
 # PhoneHunt.ps1 - Read-only Android threat hunt + health check over adb.
 # Changes NOTHING on the phone. Redacts e-mail addresses and coordinates in every output.
-# Usage: powershell -ExecutionPolicy Bypass -File PhoneHunt.ps1 [-OutDir <dir>] [-Perf] [-Serial <id>]
+# Usage: powershell -ExecutionPolicy Bypass -File PhoneHunt.ps1 [-OutDir <dir>] [-Perf] [-Serial <id>] [-BaselinePath <path>] [-SaveBaseline]
 param(
   [string]$Adb    = "$env:USERPROFILE\.claude\tools\android\platform-tools\adb.exe",
   [string]$OutDir = (Join-Path $env:USERPROFILE ("threat-hunter-raporlar\telefon-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))),
   [string]$Serial = '',
   [switch]$Perf,
-  [int]$WaitSeconds = 60
+  [int]$WaitSeconds = 60,
+  [string]$BaselinePath = '',
+  [switch]$SaveBaseline
 )
 $ErrorActionPreference = 'SilentlyContinue'
 [Threading.Thread]::CurrentThread.CurrentCulture   = [Globalization.CultureInfo]::InvariantCulture
@@ -337,12 +339,65 @@ function Get-RiskScore($highCount, $medCount, $lowCount) {
   $rawScore = ([int]$highCount * 25) + ([int]$medCount * 8) + ([int]$lowCount * 2)
   return [math]::Min(100, [math]::Max(0, $rawScore))
 }
+function Compare-HuntBaseline($currentFindings, $baselineFindings) {
+  $currList = @($currentFindings | Where-Object { $_ -ne $null })
+  $baseList = @($baselineFindings | Where-Object { $_ -ne $null })
+  $baseMap = @{}
+  foreach ($b in $baseList) {
+    $k = ("{0}|{1}|{2}" -f [string]$b.Category, [string]$b.Item, [string]$b.Detail).ToLowerInvariant()
+    if (-not $baseMap.ContainsKey($k)) { $baseMap[$k] = $b }
+  }
+  $currMap = @{}
+  $newItems = New-Object System.Collections.ArrayList
+  $persistentItems = New-Object System.Collections.ArrayList
+  $resolvedItems = New-Object System.Collections.ArrayList
+  foreach ($c in $currList) {
+    $k = ("{0}|{1}|{2}" -f [string]$c.Category, [string]$c.Item, [string]$c.Detail).ToLowerInvariant()
+    if (-not $currMap.ContainsKey($k)) { $currMap[$k] = $c }
+    if ($baseMap.ContainsKey($k)) {
+      [void]$persistentItems.Add([pscustomobject]@{ Status = 'PERSISTENT'; Severity = $c.Severity; Category = $c.Category; MitreTechnique = $c.MitreTechnique; Item = $c.Item; Detail = $c.Detail })
+    } else {
+      [void]$newItems.Add([pscustomobject]@{ Status = 'NEW'; Severity = $c.Severity; Category = $c.Category; MitreTechnique = $c.MitreTechnique; Item = $c.Item; Detail = $c.Detail })
+    }
+  }
+  foreach ($b in $baseList) {
+    $k = ("{0}|{1}|{2}" -f [string]$b.Category, [string]$b.Item, [string]$b.Detail).ToLowerInvariant()
+    if (-not $currMap.ContainsKey($k)) {
+      [void]$resolvedItems.Add([pscustomobject]@{ Status = 'RESOLVED'; Severity = $b.Severity; Category = $b.Category; MitreTechnique = $b.MitreTechnique; Item = $b.Item; Detail = $b.Detail })
+    }
+  }
+  return [pscustomobject]@{
+    HasBaseline = ($baseList.Count -gt 0)
+    NewCount = $newItems.Count
+    PersistentCount = $persistentItems.Count
+    ResolvedCount = $resolvedItems.Count
+    New = @($newItems)
+    Persistent = @($persistentItems)
+    Resolved = @($resolvedItems)
+  }
+}
 $order = @{ High = 0; Medium = 1; Low = 2; Info = 3 }
 $sorted = @($findings | Sort-Object { $order[$_.Severity] }, Category, Item)
 ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File (Join-Path $OutDir 'findings.json') -Encoding utf8
+
+$effectiveBaseline = if ($BaselinePath) { $BaselinePath } else { Join-Path $OutDir 'baseline.json' }
+$baselineDiff = $null
+if (Test-Path -LiteralPath $effectiveBaseline) {
+  $baselineRaw = Get-Content -LiteralPath $effectiveBaseline -Raw -Encoding utf8 | ConvertFrom-Json
+  $baselineItems = if ($null -eq $baselineRaw) { @() } else { @($baselineRaw) }
+  $baselineDiff = Compare-HuntBaseline $sorted $baselineItems
+  ConvertTo-Json -InputObject $baselineDiff -Depth 4 | Out-File (Join-Path $OutDir 'baseline-diff.json') -Encoding utf8
+}
+if ($SaveBaseline) {
+  $baseParent = Split-Path -Path $effectiveBaseline -Parent
+  if ($baseParent -and -not (Test-Path -LiteralPath $baseParent)) { New-Item -ItemType Directory -Force -Path $baseParent | Out-Null }
+  ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File $effectiveBaseline -Encoding utf8
+}
+
 $cnt = @{}; foreach ($k in 'High', 'Medium', 'Low', 'Info') { $cnt[$k] = @($sorted | Where-Object Severity -eq $k).Count }
 $riskScore = Get-RiskScore $cnt.High $cnt.Medium $cnt.Low
 $riskLevel = if ($riskScore -ge 70) { 'CRITICAL' } elseif ($riskScore -ge 40) { 'ELEVATED' } elseif ($riskScore -ge 15) { 'LOW' } else { 'CLEAN' }
+$diffSummary = if ($baselineDiff) { [pscustomobject]@{ Compared = $true; New = $baselineDiff.NewCount; Persistent = $baselineDiff.PersistentCount; Resolved = $baselineDiff.ResolvedCount } } else { [pscustomobject]@{ Compared = $false; New = 0; Persistent = 0; Resolved = 0 } }
 $execSummary = [pscustomobject]@{
   GeneratedAt = (Get-Date -Format 'o')
   Model = $p['ro.product.model']
@@ -351,18 +406,22 @@ $execSummary = [pscustomobject]@{
   RiskScore = $riskScore
   RiskLevel = $riskLevel
   Counts = [pscustomobject]@{ High = $cnt.High; Medium = $cnt.Medium; Low = $cnt.Low; Info = $cnt.Info }
+  BaselineDiff = $diffSummary
 }
 ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File (Join-Path $OutDir 'summary.json') -Encoding utf8
+$diffBanner = if ($baselineDiff) { "<div class='badge'>Baseline Diff: NEW $($baselineDiff.NewCount) | PERSISTENT $($baselineDiff.PersistentCount) | RESOLVED $($baselineDiff.ResolvedCount)</div>" } else { '' }
 $htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$($_.Severity)</td><td>$($_.Category)</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$_.Item))</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$_.Detail))</td></tr>" }) -join "`n"
-$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><title>PhoneHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold}</style></head><body><h1>PhoneHunt Executive Summary</h1><div class='badge'>RiskScore: $riskScore / 100 ($riskLevel) | Yuksek: $($cnt.High) | Orta: $($cnt.Medium) | Dusuk: $($cnt.Low) | Bilgi: $($cnt.Info)</div><table><thead><tr><th>Severity</th><th>Category</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
+$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><title>PhoneHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>PhoneHunt Executive Summary</h1><div class='badge'>RiskScore: $riskScore / 100 ($riskLevel) | Yuksek: $($cnt.High) | Orta: $($cnt.Medium) | Dusuk: $($cnt.Low) | Bilgi: $($cnt.Info)</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
 $htmlReport | Out-File (Join-Path $OutDir 'summary.html') -Encoding utf8
 $rep = New-Object System.Collections.ArrayList
 [void]$rep.Add("TELEFON TEHDIT TARAMASI - $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
 [void]$rep.Add("Cihaz: $($p['ro.product.model'])  Android $($p['ro.build.version.release'])  yama $($p['ro.build.version.security_patch'])")
 [void]$rep.Add("RiskScore=$riskScore/100 ($riskLevel)  Yuksek=$($cnt.High)  Orta=$($cnt.Medium)  Dusuk=$($cnt.Low)  Bilgi=$($cnt.Info)")
+if ($baselineDiff) { [void]$rep.Add("BaselineDiff: NEW=$($baselineDiff.NewCount) PERSISTENT=$($baselineDiff.PersistentCount) RESOLVED=$($baselineDiff.ResolvedCount)") }
 [void]$rep.Add("Not: Salt-okunur. Root olmadan uygulama ici veriler, kullanici sertifikalari ve sistem dosyalari okunamaz.")
 foreach ($sev in 'High', 'Medium', 'Low', 'Info') { $g = @($sorted | Where-Object Severity -eq $sev); if ($g) { [void]$rep.Add(""); [void]$rep.Add("== $sev ($($g.Count))"); foreach ($f in $g) { [void]$rep.Add("[$($f.Category)] $($f.Item)"); [void]$rep.Add("    $($f.Detail)") } } }
 $rep | Out-File (Join-Path $OutDir 'rapor.txt') -Encoding utf8
 Write-Host ("Bitti. RiskScore={0}/100 ({1}) Yuksek={2} Orta={3} Dusuk={4} Bilgi={5}" -f $riskScore, $riskLevel, $cnt.High, $cnt.Medium, $cnt.Low, $cnt.Info) -ForegroundColor Green
+if ($baselineDiff) { Write-Host ("Baseline diff: NEW={0} PERSISTENT={1} RESOLVED={2}" -f $baselineDiff.NewCount, $baselineDiff.PersistentCount, $baselineDiff.ResolvedCount) }
 Write-Host "Rapor: $(Join-Path $OutDir 'rapor.txt')"
 
