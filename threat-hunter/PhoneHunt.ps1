@@ -49,7 +49,47 @@ function Red($s) {
 }
 function Raw($name, $text) { (Red (($text | Out-String))) | Out-File (Join-Path $OutDir "raw\$name.txt") -Encoding utf8 }
 $findings = New-Object System.Collections.ArrayList
-function Add-Finding($sev, $cat, $item, $detail) { [void]$findings.Add([pscustomobject]@{ Severity = $sev; Category = $cat; Item = (Red $item); Detail = (Red (Cut $detail 400)) }) }
+$mitreMap = @{
+  Cihaz            = 'T1426'
+  Butunluk         = 'T1398'
+  Guncellik        = 'T1426'
+  Ayar             = 'T1547.001'
+  Ag               = 'T1071'
+  Kilit            = 'T1426'
+  Konum            = 'T1430'
+  Paket            = 'T1418'
+  Casus            = 'T1418'
+  Yetki            = 'T1404'
+  SistemUygulamasi = 'T1543.003'
+  Kaynak           = 'T1418'
+  Gizli            = 'T1628'
+  Taklit           = 'T1655'
+  Erisilebilirlik  = 'T1453'
+  Bildirim         = 'T1517'
+  Klavye           = 'T1417.001'
+  Yonetici         = 'T1401'
+  Kullanici        = 'T1418'
+  Rol              = 'T1547.001'
+  Sifre            = 'T1409'
+  OzelIzin         = 'T1059'
+  VPN              = 'T1071'
+  Hesap            = 'T1418'
+  Pil              = 'T1426'
+  Isi              = 'T1426'
+  Performans       = 'T1426'
+  Bellek           = 'T1426'
+  Telsiz           = 'T1071'
+  Imza             = 'T1418'
+  Surec            = 'T1059'
+}
+function Get-MitreTechnique($cat) {
+  if ($mitreMap.ContainsKey($cat)) { return $mitreMap[$cat] }
+  return 'T1418'
+}
+function Add-Finding($sev, $cat, $item, $detail, $mitre = '') {
+  $tech = if ($mitre) { $mitre } else { Get-MitreTechnique $cat }
+  [void]$findings.Add([pscustomobject]@{ Severity = $sev; Category = $cat; MitreTechnique = $tech; Item = (Red $item); Detail = (Red (Cut $detail 400)) })
+}
 function PkgOf($component) { (([string]$component).Trim() -split '/')[0] }
 
 $vendor = '^(android$|android\.|com\.android\.|com\.google\.|com\.samsung\.|com\.sec\.|com\.knox|com\.sem\.|com\.osp\.|com\.wssyncmldm|com\.wsomacp|com\.skms|com\.monotype|com\.mygalaxy|com\.hiya|com\.qualcomm|vendor\.|com\.microsoft\.appmanager|com\.facebook\.(system|services|appmanager)$)'

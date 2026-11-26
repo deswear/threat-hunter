@@ -11,8 +11,36 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 $findings = New-Object System.Collections.ArrayList
 $sigCache = @{}
 
-function Add-Finding($sev, $cat, $item, $detail) {
-    [void]$findings.Add([pscustomobject]@{Severity=$sev; Category=$cat; Item=$item; Detail=$detail})
+$mitreMap = @{
+    Autorun         = 'T1547.001'
+    StartupFolder   = 'T1547.001'
+    Hijack          = 'T1546'
+    ScheduledTask   = 'T1053.005'
+    Service         = 'T1543.003'
+    Driver          = 'T1543.003'
+    WMI             = 'T1546.003'
+    Process         = 'T1059'
+    Masquerade      = 'T1036.005'
+    Network         = 'T1071'
+    RecentFile      = 'T1204.002'
+    Posture         = 'T1562.001'
+    DefenderHistory = 'T1562.001'
+    Hosts           = 'T1565.001'
+    Proxy           = 'T1090'
+    DNS             = 'T1071.004'
+    Account         = 'T1087.001'
+    RootCert        = 'T1553.004'
+    BrowserExt      = 'T1176'
+    PSHistory       = 'T1059.001'
+    EventLog        = 'T1543.003'
+}
+function Get-MitreTechnique($cat) {
+    if ($mitreMap.ContainsKey($cat)) { return $mitreMap[$cat] }
+    return 'T1082'
+}
+function Add-Finding($sev, $cat, $item, $detail, $mitre = '') {
+    $tech = if ($mitre) { $mitre } else { Get-MitreTechnique $cat }
+    [void]$findings.Add([pscustomobject]@{Severity=$sev; Category=$cat; MitreTechnique=$tech; Item=$item; Detail=$detail})
 }
 function Get-Sig($path) {
     if (-not $path) { return 'NoAccess' }

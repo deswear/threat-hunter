@@ -91,6 +91,17 @@ class ThreatHunterScriptsTest(unittest.TestCase):
             self.assertIn("summary.html", content, name)
             self.assertIsNotNone(re.search(r"\[math\]::Min\(100,\s*\[math\]::Max\(0,\s*\$rawScore\)\)", content), name)
 
+    def test_mitre_attack_technique_mapping_tags(self):
+        required_techniques = ("T1547.001", "T1543.003", "T1059", "T1071")
+        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
+            content = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("function Get-MitreTechnique($cat)", content, name)
+            self.assertIn("MitreTechnique", content, name)
+            for tech in required_techniques:
+                self.assertIn(tech, content, f"{name} missing MITRE tag {tech}")
+        phone_content = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        self.assertIn("T1418", phone_content)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
