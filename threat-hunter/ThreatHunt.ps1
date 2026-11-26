@@ -1,4 +1,4 @@
-﻿# ThreatHunt.ps1 - Read-only heuristic threat hunting for Windows.
+# ThreatHunt.ps1 - Read-only heuristic threat hunting for Windows.
 # Changes NOTHING on the system. Outputs JSON + text findings.
 # Usage: powershell -ExecutionPolicy Bypass -File ThreatHunt.ps1 [-OutDir <dir>]
 param([string]$OutDir = (Join-Path $PSScriptRoot "scan-results"))
@@ -27,6 +27,7 @@ function Get-ExePath($cmd) {
     if (-not $cmd) { return $null }
     $c = [Environment]::ExpandEnvironmentVariables($cmd.Trim())
     if ($c -match '^"([^"]+)"') { return $matches[1] }
+    if ($c -match '^([A-Za-z]:\\.+?\.(exe|dll|bat|cmd|ps1|vbs|js|scr|com))(\s|$)') { return $matches[1] }
     if ($c -match '^(.+?\.(exe|dll|bat|cmd|ps1|vbs|js|scr|com))\b') { return $matches[1] }
     return ($c -split ' ')[0]
 }
@@ -110,11 +111,13 @@ Get-CimInstance -Namespace root\subscription -ClassName __EventConsumer | ForEac
 }
 
 Write-Host "[6/11] Running processes..."
-$procs = Get-CimInstance Win32_Process
+$procs = @(Get-CimInstance Win32_Process)
+$pmap = @{}; foreach ($p in $procs) { $pmap[[int]$p.ProcessId] = $p }
 foreach ($p in $procs) {
     if (-not $p.ExecutablePath) { continue }
     $sig = Get-Sig $p.ExecutablePath
-    $parent = ($procs | Where-Object ProcessId -eq $p.ParentProcessId).Name
+    $parentObj = $pmap[[int]$p.ParentProcessId]
+    $parent = if ($parentObj) { $parentObj.Name } else { '' }
     if ($p.CommandLine -match $suspCmd) { Add-Finding 'High' 'Process' "$($p.Name) PID $($p.ProcessId) (parent $parent)" $p.CommandLine }
     elseif ($sig -notlike 'Valid*') {
         $sev = if ($p.ExecutablePath -match $userWritable) { 'Medium' } else { 'Low' }
@@ -128,7 +131,6 @@ foreach ($p in $procs) {
 }
 
 Write-Host "[7/11] Network connections..."
-$pmap = @{}; $procs | ForEach-Object { $pmap[[int]$_.ProcessId] = $_ }
 Get-NetTCPConnection -State Established,Listen | ForEach-Object {
     $pr = $pmap[[int]$_.OwningProcess]; $path = $pr.ExecutablePath; $sig = Get-Sig $path; if ($sig -eq 'NoAccess') { $sig = 'Valid:(protected system process)' }
     $remote = $_.RemoteAddress
@@ -165,8 +167,9 @@ if ($mp) {
 }
 $pref = Get-MpPreference
 foreach ($x in @($pref.ExclusionPath) + @($pref.ExclusionProcess) + @($pref.ExclusionExtension)) { if ($x -and $x -notmatch 'N/A') { Add-Finding 'Medium' 'Posture' 'Defender exclusion' $x } }
+$threatMap = @{}; Get-MpThreat | ForEach-Object { $threatMap[$_.ThreatID] = $_.ThreatName }
 Get-MpThreatDetection | Select-Object -First 50 | ForEach-Object {
-    $n = (Get-MpThreat | Where-Object ThreatID -eq $_.ThreatID).ThreatName
+    $n = $threatMap[$_.ThreatID]
     Add-Finding 'High' 'DefenderHistory' "$n" "$($_.InitialDetectionTime) | $($_.Resources -join ', ') | action=$($_.ActionSuccess)" }
 Get-NetFirewallProfile | Where-Object { -not $_.Enabled } | ForEach-Object { Add-Finding 'High' 'Posture' "Firewall $($_.Name)" 'DISABLED' }
 $uac = (Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
@@ -195,15 +198,15 @@ $hist = "$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_histor
 if (Test-Path $hist) { Select-String -Path $hist -Pattern $suspCmd | Select-Object -Last 20 | ForEach-Object { Add-Finding 'Medium' 'PSHistory' "line $($_.LineNumber)" $_.Line } }
 # Security log: new services / failed logons (needs admin; silently skipped otherwise)
 Get-WinEvent -FilterHashtable @{LogName='System'; Id=7045; StartTime=(Get-Date).AddDays(-30)} -MaxEvents 30 | ForEach-Object { Add-Finding 'Low' 'EventLog' 'New service installed' "$($_.TimeCreated) $($_.Properties[0].Value) -> $($_.Properties[1].Value)" }
-$fail = (Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625; StartTime=(Get-Date).AddDays(-7)} -MaxEvents 500).Count
+$fail = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625; StartTime=(Get-Date).AddDays(-7)} -MaxEvents 500).Count
 if ($fail -gt 20) { Add-Finding 'Medium' 'EventLog' 'Failed logons (7d)' "$fail" }
 
 $order = @{High=0;Medium=1;Low=2;Info=3}
-$sorted = $findings | Sort-Object { $order[$_.Severity] }, Category
-$sorted | ConvertTo-Json -Depth 3 | Out-File (Join-Path $OutDir 'findings.json') -Encoding utf8
+$sorted = @($findings | Sort-Object { $order[$_.Severity] }, Category)
+ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File (Join-Path $OutDir 'findings.json') -Encoding utf8
 $sorted | Format-Table -AutoSize -Wrap | Out-String -Width 400 | Out-File (Join-Path $OutDir 'findings.txt') -Encoding utf8
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
-Write-Host ("Done. Admin={0}  High={1} Medium={2} Low={3} Info={4}" -f $isAdmin, ($sorted|? Severity -eq High).Count, ($sorted|? Severity -eq Medium).Count, ($sorted|? Severity -eq Low).Count, ($sorted|? Severity -eq Info).Count)
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Write-Host ("Done. Admin={0}  High={1} Medium={2} Low={3} Info={4}" -f $isAdmin, @($sorted|? Severity -eq High).Count, @($sorted|? Severity -eq Medium).Count, @($sorted|? Severity -eq Low).Count, @($sorted|? Severity -eq Info).Count)
 Write-Host "Results: $OutDir"
 
 

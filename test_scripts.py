@@ -1,0 +1,86 @@
+"""PowerShell betiklerinin statik sözdizimi, kodlama ve güvenlik kuralları doğrulaması."""
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent / "threat-hunter"
+SCRIPTS = ["ThreatHunt.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1", "Restart-UmdfDevices.ps1"]
+
+
+def _balanced_delimiters(text: str) -> bool:
+    """Yorum ve dizge dışındaki (), {}, [] dengesini denetler."""
+    pairs = {")": "(", "}": "{", "]": "["}
+    stack = []
+    in_sq = in_dq = in_comment = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+        elif in_sq:
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    i += 1
+                else:
+                    in_sq = False
+        elif in_dq:
+            if ch == "`" and i + 1 < len(text):
+                i += 1
+            elif ch == '"':
+                in_dq = False
+        else:
+            if ch == "#":
+                in_comment = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == '"':
+                in_dq = True
+            elif ch in "({[":
+                stack.append(ch)
+            elif ch in ")}]":
+                if not stack or stack[-1] != pairs[ch]:
+                    return False
+                stack.pop()
+        i += 1
+    return len(stack) == 0 and not in_sq and not in_dq
+
+
+class ThreatHunterScriptsTest(unittest.TestCase):
+    def test_all_scripts_exist_and_valid_utf8(self):
+        for name in SCRIPTS:
+            p = ROOT / name
+            self.assertTrue(p.exists(), f"{name} eksik")
+            content = p.read_text(encoding="utf-8")
+            self.assertGreater(len(content), 100, name)
+            self.assertTrue(_balanced_delimiters(content), f"{name} parantez/süslü parantez dengesiz")
+
+    def test_invariant_culture_for_turkish_locale_safety(self):
+        for name in ("ThreatHunt.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1"):
+            content = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("InvariantCulture", content, f"{name} InvariantCulture içermeli")
+
+    def test_threathunt_optimizations_and_json_array(self):
+        content = (ROOT / "ThreatHunt.ps1").read_text(encoding="utf-8")
+        self.assertIn("$pmap[[int]$p.ParentProcessId]", content)
+        self.assertIn("$threatMap = @{}", content)
+        self.assertIn("ConvertTo-Json -InputObject $sorted", content)
+
+    def test_fix_security_handles_unquoted_paths(self):
+        content = (ROOT / "Fix-Security.ps1").read_text(encoding="utf-8")
+        self.assertIn("function Get-ExePath($cmd)", content)
+        self.assertIn("Test-Path -LiteralPath $exe", content)
+
+    def test_phonehunt_batched_adb_and_redaction(self):
+        content = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        self.assertIn("settings list global", content)
+        self.assertIn("settings list secure", content)
+        self.assertIn("$thirdByPkg = @{}", content)
+        self.assertIn("<konum>", content)
+        self.assertIn("<hesap-", content)
+        self.assertIn("[10/10]", content)
+        self.assertNotIn("[1/9]", content)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

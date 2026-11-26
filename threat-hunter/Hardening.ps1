@@ -1,4 +1,4 @@
-﻿# Hardening.ps1 - read-only security posture check. Changes nothing.
+# Hardening.ps1 - read-only security posture check. Changes nothing.
 param([string]$Out = "$env:TEMP\threat-hunter-admin\hardening.txt")
 $ErrorActionPreference = 'SilentlyContinue'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
@@ -45,6 +45,8 @@ Rep 'WU last success' ((New-Object -ComObject Microsoft.Update.AutoUpdate).Resul
 $apps = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | ? DisplayName
 $apps | ? { $_.DisplayName -match '(?i)java|flash|adobe reader|acrobat|winrar|7-zip|vlc|python|node\.js|putty|filezilla|anydesk|teamviewer|npcap|wireshark|bluestacks|utorrent|qbittorrent|zoom|openssl' } | % { Rep "App" "$($_.DisplayName) $($_.DisplayVersion)" }
 Rep 'Listening ports (non-local)' ((Get-NetTCPConnection -State Listen | ? LocalAddress -in '0.0.0.0','::' | % { "$($_.LocalPort)/$((Get-Process -Id $_.OwningProcess).Name)" } | Sort -Unique) -join ', ')
+$outDir = Split-Path -Parent $Out
+if ($outDir) { New-Item -ItemType Directory -Force $outDir | Out-Null }
 $r | Out-File $Out -Encoding utf8
 
 

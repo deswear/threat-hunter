@@ -68,16 +68,24 @@ if ((Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Remote Assistance'
     Write-Host "  Uzaktan Yardim kapatildi." -ForegroundColor Green } }
 
 # 6) Kaldirilmis programlardan kalan oksuz baslangic kayitlari (dosyasi yok)
+function Get-ExePath($cmd) {
+  if (-not $cmd) { return $null }
+  $c = [Environment]::ExpandEnvironmentVariables($cmd.Trim())
+  if ($c -match '^"([^"]+)"') { return $matches[1] }
+  if ($c -match '^([A-Za-z]:\\.+?\.(exe|dll|bat|cmd|ps1|vbs|js|scr|com))(\s|$)') { return $matches[1] }
+  if ($c -match '^(.+?\.(exe|dll|bat|cmd|ps1|vbs|js|scr|com))\b') { return $matches[1] }
+  return ($c -split ' ')[0]
+}
 $runOrphans = 'Teams','CiscoMeetingDaemon','EADM'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$found = $runOrphans | ? { $v = (Get-ItemProperty $runKey).$_; $v -and -not (Test-Path ([regex]::Match($v,'"([^"]+)"').Groups[1].Value)) }
+$found = $runOrphans | ? { $v = (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).$_; $exe = Get-ExePath $v; $v -and $exe -and -not (Test-Path -LiteralPath $exe) }
 if ($found -and (Ask "6) Dosyasi silinmis baslangic kayitlari: $($found -join ', '). Temizlensin mi? (yedek: HKCU-Run.reg)")) {
   $found | % { Remove-ItemProperty $runKey $_ }; Note "reg import `"$bk\HKCU-Run.reg`""
   Write-Host "  Temizlendi." -ForegroundColor Green }
 
 # 7) Oksuz hizmetler (programi kaldirilmis, exe yok)
 $svcOrphans = 'EasyAntiCheat','EasyAntiCheat_EOS','EABackgroundService','HuaweiHiSuiteService64.exe'
-$svcFound = $svcOrphans | ? { $s = Get-CimInstance Win32_Service -Filter "Name='$_'"; $s -and -not (Test-Path ([regex]::Match($s.PathName,'"([^"]+)"').Groups[1].Value)) }
+$svcFound = $svcOrphans | ? { $s = Get-CimInstance Win32_Service -Filter "Name='$_'"; $exe = Get-ExePath $s.PathName; $s -and $exe -and -not (Test-Path -LiteralPath $exe) }
 if ($svcFound -and (Ask "7) Exe dosyasi olmayan hizmetler: $($svcFound -join ', '). Silinsin mi? (kayit defteri yedegi alinir)")) {
   foreach ($s in $svcFound) { reg export "HKLM\SYSTEM\CurrentControlSet\Services\$s" (Join-Path $bk "svc-$s.reg") /y | Out-Null
     sc.exe delete $s | Out-Null; Note "reg import `"$bk\svc-$s.reg`"  (sonra yeniden baslatin)" }
@@ -86,7 +94,8 @@ if ($svcFound -and (Ask "7) Exe dosyasi olmayan hizmetler: $($svcFound -join ', 
 # 8) Oksuz Lenovo Vantage gorevleri
 $tasks = @(@{P='\Lenovo\Vantage\Schedule\'; N='NotificationCenter'}, @{P='\Lenovo\Vantage\'; N='StartupFixPlan'})
 $tFound = $tasks | ? { $t = Get-ScheduledTask -TaskPath $_.P -TaskName $_.N -ErrorAction SilentlyContinue
-  $t -and -not (Test-Path (($t.Actions[0].Execute) -replace '\\\\','\')) }
+  $exe = if ($t -and $t.Actions) { Get-ExePath (($t.Actions[0].Execute) -replace '\\\\','\') } else { $null }
+  $t -and $exe -and -not (Test-Path -LiteralPath $exe) }
 if ($tFound -and (Ask "8) Dosyasi olmayan Lenovo Vantage gorevleri: $(($tFound | % { $_.N }) -join ', '). Silinsin mi?")) {
   foreach ($t in $tFound) { Export-ScheduledTask -TaskPath $t.P -TaskName $t.N | Out-File (Join-Path $bk "task-$($t.N).xml")
     Unregister-ScheduledTask -TaskPath $t.P -TaskName $t.N -Confirm:$false
