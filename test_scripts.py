@@ -211,6 +211,74 @@ class ThreatHunterScriptsTest(unittest.TestCase):
                     f"{name} ağ çağrısı yapıyorsa TLS 1.2 zorunlu kılmalı",
                 )
 
+    def test_phonehunt_posix_single_quote_escaping_and_adb_hardening(self):
+        phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        # PowerShell double-quoted replacement must emit single backslash '\'' (not '\\'')
+        self.assertIn("""-replace "'", "'\\''\"""", phone)
+        self.assertNotIn("""-replace "'", "'\\\\''\"""", phone)
+        # Fallback and batched sha256sum must both use Format-ShArg with -- option separator
+        self.assertIn("sha256sum -- $quoted", phone)
+        self.assertIn('"sha256sum -- " + (Format-ShArg $path)', phone)
+        # PATH fallback for adb discovery
+        self.assertIn("Get-Command adb -ErrorAction SilentlyContinue", phone)
+        # Strict Google LLC Authenticode subject matching (CN and O), not loose 'Google' substring
+        self.assertIn("CN=(\"?", phone)
+        self.assertIn("Google LLC", phone)
+        self.assertIn("O=(\"?", phone)
+        self.assertNotIn("-notmatch 'Google'", phone)
+
+    def test_phonehunt_stable_parent_baseline_path(self):
+        phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        self.assertIn("Split-Path -Path $OutDir -Parent", phone)
+        self.assertIn("Join-Path $OutRoot 'baseline.json'", phone)
+        self.assertNotIn("Join-Path $OutDir 'baseline.json'", phone)
+
+    def test_phonehunt_severity_branch_and_tryparse_guards(self):
+        phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        # No duplicate Medium/Medium severity branch
+        self.assertNotRegex(phone, r"\{\s*'Medium'\s*\}\s*else\s*\{\s*'Medium'\s*\}")
+        self.assertIn("{ 'High' } else { 'Medium' }", phone)
+        # All double conversions must use [double]::TryParse, no raw [double] casts
+        self.assertGreaterEqual(phone.count("[double]::TryParse("), 6)
+        self.assertNotRegex(phone, r"\[double\](?!::TryParse)")
+
+    def test_fix_security_try_catch_and_error_action_stop(self):
+        fix = (ROOT / "Fix-Security.ps1").read_text(encoding="utf-8")
+        for cmd in (
+            "Set-MpPreference -EnableNetworkProtection Enabled",
+            "Set-MpPreference -CloudBlockLevel High",
+            "Add-MpPreference -AttackSurfaceReductionRules_Ids",
+        ):
+            self.assertIn(cmd, fix)
+            m = re.search(rf"try\s*\{{[^}}]*{re.escape(cmd)}[^\n]*-ErrorAction Stop[^}}]*Note\s+\"[^}}]*\}}\s*catch\s*\{{", fix, flags=re.S)
+            self.assertIsNotNone(m, f"{cmd} must be wrapped in try/catch with -ErrorAction Stop before Note")
+
+    def test_restart_umdf_requires_administrator(self):
+        umdf = (ROOT / "Restart-UmdfDevices.ps1").read_text(encoding="utf-8")
+        self.assertIn("#Requires -RunAsAdministrator", umdf)
+
+    def test_html_summary_includes_escaped_mitre_technique_column(self):
+        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
+            content = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("<th>MitreTechnique</th>", content, name)
+            self.assertIn("ConvertTo-SafeHtml $_.MitreTechnique", content, name)
+
+    def test_no_utf8_mojibake_and_invariant_lowercase(self):
+        mojibake_re = re.compile(r"Ä±|Ã§|ÅŸ|Ã¼|Ã¶|ÄŸ|â€|\ufffd")
+        for name in SCRIPTS:
+            content = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIsNone(mojibake_re.search(content), f"Mojibake detected in {name}")
+            code_only = self._strip_ps_strings_and_comments(content)
+            self.assertNotRegex(code_only, r"\.To(Lower|Upper)\(", f"Locale-sensitive ToLower/ToUpper in {name}")
+        threat = (ROOT / "ThreatHunt.ps1").read_text(encoding="utf-8")
+        self.assertIn("(I/ı)", threat)
+
+    def test_ci_workflow_runs_unittest_discover(self):
+        ci = ROOT.parent / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(ci.exists(), ".github/workflows/ci.yml missing")
+        ci_text = ci.read_text(encoding="utf-8")
+        self.assertIn("unittest discover", ci_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

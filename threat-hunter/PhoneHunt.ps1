@@ -21,7 +21,7 @@ function Test-SafePath([string]$PathValue, [string]$ParamName = 'Path') {
   return $PathValue.Trim()
 }
 function Format-ShArg([string]$Value) {
-  return "'" + (([string]$Value -replace '[\x00-\x1f]', '') -replace "'", "'\\''") + "'"
+  return "'" + (([string]$Value -replace '[\x00-\x1f]', '') -replace "'", "'\''") + "'"
 }
 function Protect-CsvField([object]$Value) {
   $s = ([string]$Value -replace '[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]', ' ').Trim()
@@ -41,13 +41,21 @@ if ($Serial -and $Serial -notmatch '^[A-Za-z0-9._:-]+$') {
 }
 if ($WaitSeconds -lt 1 -or $WaitSeconds -gt 600) { $WaitSeconds = 60 }
 
+if (-not (Test-Path -LiteralPath $Adb) -and -not $PSBoundParameters.ContainsKey('Adb')) {
+  $adbCmd = Get-Command adb -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
+  if ($adbCmd -and $adbCmd.Source) {
+    $Adb = Test-SafePath $adbCmd.Source 'Adb'
+  }
+}
 if (-not (Test-Path -LiteralPath $Adb)) {
   Write-Host "adb bulunamadi: $Adb" -ForegroundColor Red
   Write-Host "Google platform-tools gerekli: https://developer.android.com/tools/releases/platform-tools"
   exit 2
 }
 $sig = Get-AuthenticodeSignature -LiteralPath $Adb
-if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Google') { Write-Host "adb imzasi Google degil, calistirilmiyor." -ForegroundColor Red; exit 3 }
+$subj = if ($sig -and $sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
+$isGoogleSigner = ($subj -match '(^|,\s*)CN=("?Google LLC"?)(,|$)') -and ($subj -match '(^|,\s*)O=("?Google LLC"?)(,|$)')
+if (-not $sig -or $sig.Status -ne 'Valid' -or -not $isGoogleSigner) { Write-Host "adb imzasi Google LLC degil veya gecersiz, calistirilmiyor." -ForegroundColor Red; exit 3 }
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'raw') | Out-Null
 & $Adb start-server 2>$null | Out-Null
@@ -279,7 +287,7 @@ $bad = @($lc | Where-Object { $_ -match 'BAD_AUTHENTICATION|BadAuthentication' }
 if ($bad -ge 5) { Add-Finding 'Medium' 'Hesap' 'Google oturum hatasi dongusu' "Son gunluk penceresinde $bad BAD_AUTHENTICATION. Bir Google hesabinin oturumu gecersiz: Play Hizmetleri islemciyi/pili yorar, Haritalar/konum paylasimi bozulur. Hesaba yeniden giris yapin ya da hesabi kaldirin." }
 $nt = Sh 'dumpsys notification --noredact'
 foreach ($t in ($nt | Where-Object { $_ -match 'android\.(title|text)=' -and $_ -match '(?i)oturum a|hesapta i|sign.?in required|account action|yeni oturum|new sign.?in|g.venlik uyar|security alert' } | ForEach-Object { ($_ -replace '^.*android\.(title|text)=\w*\s*\(?', '' -replace '\)\s*$', '').Trim() } | Sort-Object -Unique)) {
-  $sev = if ($t -match '(?i)yeni oturum|new sign') { 'Medium' } else { 'Medium' }
+  $sev = if ($t -match '(?i)yeni oturum|new sign.?in|g.venlik uyar|security alert') { 'High' } else { 'Medium' }
   Add-Finding $sev 'Hesap' 'Bekleyen hesap bildirimi' "$t - telefonda bildirime dokunup inceleyin" }
 $cs = Sh 'dumpsys content'; $authErr = @($cs | Where-Object { $_ -match 'authentication-error' }).Count
 if ($authErr -gt 0) { Add-Finding 'Low' 'Hesap' 'Esitleme kimlik hatalari' "$authErr kayit (rehber/takvim/gmail esitlemesi basarisiz)" }
@@ -298,24 +306,40 @@ if ($Perf) {
   $lvl = ([regex]::Match(($bat -join "`n"), '(?m)^\s*level:\s*(\d+)')).Groups[1].Value
   $asoc = ([regex]::Match(($bat -join "`n"), 'mSavedBatteryAsoc:\s*\[(\d+)\]')).Groups[1].Value
   $temp = ([regex]::Match(($bat -join "`n"), '(?m)^\s*temperature:\s*(\d+)')).Groups[1].Value
-  Add-Finding 'Info' 'Pil' 'Pil durumu' "seviye %$lvl | saglik %$asoc | sicaklik $([math]::Round([int]$temp / 10, 1)) C"
-  if ($asoc -and [int]$asoc -lt 80) { Add-Finding 'Medium' 'Pil' 'Pil sagligi dusuk' "%$asoc - pil degisimi dusunulebilir" }
+  $tempVal = 0
+  $tempTxt = if ([int]::TryParse($temp, [ref]$tempVal)) { "$([math]::Round($tempVal / 10, 1)) C" } else { 'bilinmiyor' }
+  Add-Finding 'Info' 'Pil' 'Pil durumu' "seviye %$lvl | saglik %$asoc | sicaklik $tempTxt"
+  $asocVal = 0
+  if ([int]::TryParse($asoc, [ref]$asocVal) -and $asocVal -lt 80) { Add-Finding 'Medium' 'Pil' 'Pil sagligi dusuk' "%$asocVal - pil degisimi dusunulebilir" }
   $th = Sh 'dumpsys thermalservice'; Raw 'thermal' $th
   $ts = ([regex]::Match(($th -join "`n"), 'Thermal Status:\s*(\d)')).Groups[1].Value
   $skin = ($th | Where-Object { $_ -match 'mName=SKIN' } | Select-Object -Last 1) -replace '.*mValue=([\d\.]+).*', '$1'
-  if ($ts -and [int]$ts -ge 2) { Add-Finding 'Medium' 'Isi' 'Telefon isinmis' "Isi durumu $ts, kasa $skin C - islemci kisilir, takilma olur" }
-  $up = (ShS 'cat /proc/uptime').Split(' ')[0]; $days = [math]::Round([double]$up / 86400, 1)
-  if ($days -ge 3) { Add-Finding 'Low' 'Performans' 'Uzun suredir yeniden baslatilmadi' "$days gun" }
+  $tsVal = 0
+  if ([int]::TryParse($ts, [ref]$tsVal) -and $tsVal -ge 2) { Add-Finding 'Medium' 'Isi' 'Telefon isinmis' "Isi durumu $tsVal, kasa $skin C - islemci kisilir, takilma olur" }
+  $upRaw = ((ShS 'cat /proc/uptime').Trim() -split '\s+')[0]
+  $upVal = 0.0
+  if ([double]::TryParse($upRaw, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$upVal)) {
+    $days = [math]::Round($upVal / 86400, 1)
+    if ($days -ge 3) { Add-Finding 'Low' 'Performans' 'Uzun suredir yeniden baslatilmadi' "$days gun" }
+  }
   $mem = ShS 'cat /proc/meminfo'
-  $mt = [double]([regex]::Match($mem, 'MemTotal:\s+(\d+)')).Groups[1].Value; $ma = [double]([regex]::Match($mem, 'MemAvailable:\s+(\d+)')).Groups[1].Value
-  $st = [double]([regex]::Match($mem, 'SwapTotal:\s+(\d+)')).Groups[1].Value; $sf = [double]([regex]::Match($mem, 'SwapFree:\s+(\d+)')).Groups[1].Value
-  Add-Finding 'Info' 'Bellek' 'RAM' ("bos {0:N1}/{1:N1} GB | takas kullanimi {2:N1} GB" -f ($ma / 1MB), ($mt / 1MB), (($st - $sf) / 1MB))
-  if ($mt -gt 0 -and $ma / $mt -lt 0.12) { Add-Finding 'Low' 'Bellek' 'Bellek baskisi' 'Bos RAM %12 altinda: arka plandaki uygulamalari kapatin / derin uykuya alin' }
+  $mt = 0.0; $ma = 0.0; $st = 0.0; $sf = 0.0
+  $mtOk = [double]::TryParse(([regex]::Match($mem, 'MemTotal:\s+(\d+)')).Groups[1].Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$mt)
+  $maOk = [double]::TryParse(([regex]::Match($mem, 'MemAvailable:\s+(\d+)')).Groups[1].Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$ma)
+  [void][double]::TryParse(([regex]::Match($mem, 'SwapTotal:\s+(\d+)')).Groups[1].Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$st)
+  [void][double]::TryParse(([regex]::Match($mem, 'SwapFree:\s+(\d+)')).Groups[1].Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$sf)
+  if ($mtOk -and $maOk -and $mt -gt 0) {
+    Add-Finding 'Info' 'Bellek' 'RAM' ("bos {0:N1}/{1:N1} GB | takas kullanimi {2:N1} GB" -f ($ma / 1MB), ($mt / 1MB), (([math]::Max(0, $st - $sf)) / 1MB))
+    if ($ma / $mt -lt 0.12) { Add-Finding 'Low' 'Bellek' 'Bellek baskisi' 'Bos RAM %12 altinda: arka plandaki uygulamalari kapatin / derin uykuya alin' }
+  }
   $cpu = Sh 'dumpsys cpuinfo'; Raw 'cpuinfo' $cpu
   $topCpu = @($cpu | Where-Object { $_ -match '^\s*[\d\.]+%\s+\d+/' } | Select-Object -First 8 | ForEach-Object { ($_.Trim() -replace ':.*$', '') })
   Add-Finding 'Info' 'Performans' 'En cok islemci kullananlar' ($topCpu -join ' | ')
   $gms = $cpu | Where-Object { $_ -match '^\s*([\d\.]+)%\s+\d+/com\.google\.android\.gms:' } | Select-Object -First 1
-  if ($gms -and [double](($gms.Trim() -split '%')[0]) -ge 15) { Add-Finding 'Low' 'Performans' 'Google Play Hizmetleri yuksek islemci' "$(($gms.Trim() -split ':')[0]) - genelde bozuk hesap oturumu ya da esitleme dongusu" }
+  $gmsPct = 0.0
+  if ($gms -and [double]::TryParse((($gms.Trim() -split '%')[0]), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$gmsPct) -and $gmsPct -ge 15) {
+    Add-Finding 'Low' 'Performans' 'Google Play Hizmetleri yuksek islemci' "$(($gms.Trim() -split ':')[0]) - genelde bozuk hesap oturumu ya da esitleme dongusu"
+  }
   $mi = Sh 'dumpsys meminfo'; $start = ($mi | Select-String 'Total PSS by process' | Select-Object -First 1).LineNumber
   if ($start) { Add-Finding 'Info' 'Bellek' 'En cok RAM kullananlar' ((($mi | Select-Object -Skip $start -First 8) | ForEach-Object { ($_.Trim() -replace '\s*\(pid.*$', '') }) -join ' | ') }
 } else { Write-Host "[9/10] Performans atlandi (-Perf ile acilir)" }
@@ -334,10 +358,14 @@ if ($loc -match 'isMock=true|mock(Provider|Location)[^\n]*true') { Add-Finding '
 $lastGps = [regex]::Match($loc, 'gps[^\n]*?([-]?\d{1,3}\.\d{4,})\s*,\s*([-]?\d{1,3}\.\d{4,})')
 $lastNet = [regex]::Match($loc, '(network|fused)[^\n]*?([-]?\d{1,3}\.\d{4,})\s*,\s*([-]?\d{1,3}\.\d{4,})')
 if ($lastGps.Success -and $lastNet.Success) {
-  $g1 = [double]$lastGps.Groups[1].Value; $g2 = [double]$lastGps.Groups[2].Value
-  $n1 = [double]$lastNet.Groups[2].Value; $n2 = [double]$lastNet.Groups[3].Value
-  $km = 6371 * 2 * [math]::Asin([math]::Sqrt([math]::Pow([math]::Sin(($n1 - $g1) * [math]::PI / 360), 2) + [math]::Cos($g1 * [math]::PI / 180) * [math]::Cos($n1 * [math]::PI / 180) * [math]::Pow([math]::Sin(($n2 - $g2) * [math]::PI / 360), 2)))
-  if ($km -gt 5) { Add-Finding 'Medium' 'Konum' 'GPS ile ag konumu farkli' ("Iki kaynak arasinda yaklasik {0:N1} km. Ag konumu yanlis olabilir ya da sahte konum kaynagi olabilir." -f $km) }
+  $g1 = 0.0; $g2 = 0.0; $n1 = 0.0; $n2 = 0.0
+  if ([double]::TryParse($lastGps.Groups[1].Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$g1) -and
+      [double]::TryParse($lastGps.Groups[2].Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$g2) -and
+      [double]::TryParse($lastNet.Groups[2].Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n1) -and
+      [double]::TryParse($lastNet.Groups[3].Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n2)) {
+    $km = 6371 * 2 * [math]::Asin([math]::Sqrt([math]::Pow([math]::Sin(($n1 - $g1) * [math]::PI / 360), 2) + [math]::Cos($g1 * [math]::PI / 180) * [math]::Cos($n1 * [math]::PI / 180) * [math]::Pow([math]::Sin(($n2 - $g2) * [math]::PI / 360), 2)))
+    if ($km -gt 5) { Add-Finding 'Medium' 'Konum' 'GPS ile ag konumu farkli' ("Iki kaynak arasinda yaklasik {0:N1} km. Ag konumu yanlis olabilir ya da sahte konum kaynagi olabilir." -f $km) }
+  }
 }
 # 10c. Installed third-party APK hashes (recorded for comparison with a known-good baseline; no verdict without one)
 $hashes = New-Object System.Collections.ArrayList
@@ -345,13 +373,13 @@ $hashMap = @{}
 for ($idx = 0; $idx -lt $third.Count; $idx += 25) {
   $chunk = $third[$idx..([math]::Min($idx + 24, $third.Count - 1))]
   $quoted = ($chunk | ForEach-Object { Format-ShArg $_.Path }) -join ' '
-  foreach ($hl in (Sh "sha256sum $quoted 2>/dev/null")) {
-    if ($hl -match '^([0-9a-fA-F]{64})\s+(.+)$') { $hashMap[$matches[2].Trim()] = $matches[1].ToLower() }
+  foreach ($hl in (Sh "sha256sum -- $quoted 2>/dev/null")) {
+    if ($hl -match '^([0-9a-fA-F]{64})\s+(.+)$') { $hashMap[$matches[2].Trim()] = $matches[1].ToLowerInvariant() }
   }
 }
 foreach ($r in $third) {
   $path = $r.Path
-  $h = if ($hashMap.ContainsKey($path)) { $hashMap[$path] } else { (ShS ("sha256sum " + (Format-ShArg $path) + " 2>/dev/null")).Trim().Split(' ')[0] }
+  $h = if ($hashMap.ContainsKey($path)) { $hashMap[$path] } else { (ShS ("sha256sum -- " + (Format-ShArg $path) + " 2>/dev/null")).Trim().Split(' ')[0] }
   [void]$hashes.Add([pscustomobject]@{ Pkg = (Protect-CsvField $r.Pkg); Path = (Protect-CsvField $path); Sha256 = (Protect-CsvField $h) })
 }
 $hashes | Export-Csv -LiteralPath (Join-Path $OutDir 'raw\apk-sha256.csv') -NoTypeInformation -Encoding utf8
@@ -411,7 +439,9 @@ $order = @{ High = 0; Medium = 1; Low = 2; Info = 3 }
 $sorted = @($findings | Sort-Object { $order[$_.Severity] }, Category, Item)
 ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath (Join-Path $OutDir 'findings.json') -Encoding utf8
 
-$effectiveBaseline = if ($BaselinePath) { $BaselinePath } else { Join-Path $OutDir 'baseline.json' }
+$OutRoot = Split-Path -Path $OutDir -Parent
+if (-not $OutRoot) { $OutRoot = $OutDir }
+$effectiveBaseline = if ($BaselinePath) { $BaselinePath } else { Join-Path $OutRoot 'baseline.json' }
 $baselineDiff = $null
 if (Test-Path -LiteralPath $effectiveBaseline) {
   $baselineRaw = Get-Content -LiteralPath $effectiveBaseline -Raw -Encoding utf8 | ConvertFrom-Json
@@ -441,9 +471,9 @@ $execSummary = [pscustomobject]@{
 }
 ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File -LiteralPath (Join-Path $OutDir 'summary.json') -Encoding utf8
 $diffBanner = if ($baselineDiff) { "<div class='badge'>Baseline Diff: NEW $([int]$baselineDiff.NewCount) | PERSISTENT $([int]$baselineDiff.PersistentCount) | RESOLVED $([int]$baselineDiff.ResolvedCount)</div>" } else { '' }
-$htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$(ConvertTo-SafeHtml $_.Severity)</td><td>$(ConvertTo-SafeHtml $_.Category)</td><td>$(ConvertTo-SafeHtml $_.Item)</td><td>$(ConvertTo-SafeHtml $_.Detail)</td></tr>" }) -join "`n"
+$htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$(ConvertTo-SafeHtml $_.Severity)</td><td>$(ConvertTo-SafeHtml $_.Category)</td><td>$(ConvertTo-SafeHtml $_.MitreTechnique)</td><td>$(ConvertTo-SafeHtml $_.Item)</td><td>$(ConvertTo-SafeHtml $_.Detail)</td></tr>" }) -join "`n"
 $safeRiskLevel = ConvertTo-SafeHtml $riskLevel
-$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=`"default-src 'none'; style-src 'unsafe-inline'`"><title>PhoneHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>PhoneHunt Executive Summary</h1><div class='badge'>RiskScore: $([int]$riskScore) / 100 ($safeRiskLevel) | Yuksek: $([int]$cnt.High) | Orta: $([int]$cnt.Medium) | Dusuk: $([int]$cnt.Low) | Bilgi: $([int]$cnt.Info)</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
+$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=`"default-src 'none'; style-src 'unsafe-inline'`"><title>PhoneHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>PhoneHunt Executive Summary</h1><div class='badge'>RiskScore: $([int]$riskScore) / 100 ($safeRiskLevel) | Yuksek: $([int]$cnt.High) | Orta: $([int]$cnt.Medium) | Dusuk: $([int]$cnt.Low) | Bilgi: $([int]$cnt.Info)</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>MitreTechnique</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
 $htmlReport | Out-File -LiteralPath (Join-Path $OutDir 'summary.html') -Encoding utf8
 $rep = New-Object System.Collections.ArrayList
 [void]$rep.Add("TELEFON TEHDIT TARAMASI - $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
