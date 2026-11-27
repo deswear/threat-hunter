@@ -114,6 +114,103 @@ class ThreatHunterScriptsTest(unittest.TestCase):
             self.assertIn("baseline.json", content, name)
             self.assertIn("BaselineDiff", content, name)
 
+    @staticmethod
+    def _strip_ps_strings_and_comments(text: str) -> str:
+        """Yorumları ve dizge değişmezlerini kaldırarak çalıştırılabilir kod parçalarını döndürür."""
+        out = []
+        in_sq = in_dq = in_comment = False
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if in_comment:
+                if ch == "\n":
+                    in_comment = False
+                    out.append("\n")
+            elif in_sq:
+                if ch == "'":
+                    if i + 1 < len(text) and text[i + 1] == "'":
+                        i += 1
+                    else:
+                        in_sq = False
+                        out.append(" ")
+            elif in_dq:
+                if ch == "`" and i + 1 < len(text):
+                    i += 1
+                elif ch == '"':
+                    in_dq = False
+                    out.append(" ")
+            else:
+                if ch == "#":
+                    in_comment = True
+                elif ch == "'":
+                    in_sq = True
+                elif ch == '"':
+                    in_dq = True
+                else:
+                    out.append(ch)
+            i += 1
+        return "".join(out)
+
+    def test_path_validation_and_literal_path_usage(self):
+        for name in SCRIPTS:
+            content = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("function Test-SafePath(", content, f"{name} Test-SafePath tanımlamalı")
+            self.assertIn(r"[\x00-\x1f]", content, f"{name} kontrol karakteri denetimi içermeli")
+            self.assertIn(r"\.\.", content, f"{name} yol geçişi ('..') denetimi içermeli")
+            self.assertIn("-LiteralPath", content, f"{name} dosya işlemlerinde -LiteralPath kullanmalı")
+
+    def test_safe_quoting_and_injection_prevention(self):
+        phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        self.assertIn("function Format-ShArg(", phone)
+        self.assertNotIn("sha256sum '$path'", phone)
+        self.assertIn("Format-ShArg $path", phone)
+        self.assertIn("Format-ShArg $r.Pkg", phone)
+        self.assertIn("Format-ShArg $v", phone)
+        self.assertIn("^[A-Za-z0-9._:-]+$", phone)
+        self.assertIn("[^A-Za-z0-9._-]", phone)
+
+        fix = (ROOT / "Fix-Security.ps1").read_text(encoding="utf-8")
+        self.assertIn('sc.exe delete "$s"', fix)
+        self.assertIn("^[A-Za-z0-9._-]+$", fix)
+
+        umdf = (ROOT / "Restart-UmdfDevices.ps1").read_text(encoding="utf-8")
+        self.assertIn('pnputil /restart-device "$id"', umdf)
+        self.assertIn(r'[\x00-\x1f"]', umdf)
+
+    def test_csv_and_html_output_sanitization(self):
+        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
+            content = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("function ConvertTo-SafeHtml(", content, name)
+            self.assertIn("[System.Net.WebUtility]::HtmlEncode", content, name)
+            self.assertIn("Content-Security-Policy", content, name)
+            self.assertIn("ConvertTo-SafeHtml $_.Severity", content, name)
+            self.assertIn("ConvertTo-SafeHtml $_.Category", content, name)
+            self.assertIn("ConvertTo-SafeHtml $_.Item", content, name)
+            self.assertIn("ConvertTo-SafeHtml $_.Detail", content, name)
+            self.assertIn("function Protect-CsvField(", content, name)
+            self.assertIn("^[=+\\-@\\t]", content, name)
+
+        phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        self.assertGreaterEqual(phone.count("Export-Csv -LiteralPath"), 3)
+        self.assertNotRegex(phone, r"Export-Csv\s+(?!-LiteralPath)")
+
+    def test_no_unsafe_invoke_expression_and_tls12_for_network_calls(self):
+        unsafe_exec_re = re.compile(r"(?i)\b(Invoke-Expression|iex|Invoke-Command)\b|DownloadString\s*\(")
+        net_call_re = re.compile(r"(?i)\b(Invoke-WebRequest|Invoke-RestMethod|Start-BitsTransfer)\b|Net\.WebClient|HttpClient")
+        for name in SCRIPTS:
+            content = (ROOT / name).read_text(encoding="utf-8")
+            code_only = self._strip_ps_strings_and_comments(content)
+            self.assertIsNone(
+                unsafe_exec_re.search(code_only),
+                f"{name} güvensiz dinamik kod çalıştırma (Invoke-Expression/iex) içeremez",
+            )
+            if net_call_re.search(code_only):
+                self.assertIn(
+                    "Tls12",
+                    content,
+                    f"{name} ağ çağrısı yapıyorsa TLS 1.2 zorunlu kılmalı",
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

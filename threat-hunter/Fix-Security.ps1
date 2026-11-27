@@ -4,21 +4,30 @@
 #Requires -RunAsAdministrator
 $ErrorActionPreference = 'Continue'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
-$bk = Join-Path $env:USERPROFILE ("threat-hunter-yedek\" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-New-Item -ItemType Directory -Force $bk | Out-Null
-Start-Transcript (Join-Path $bk 'log.txt') | Out-Null
+[Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::InvariantCulture
+
+function Test-SafePath([string]$PathValue, [string]$ParamName = 'Path') {
+  if ([string]::IsNullOrWhiteSpace($PathValue)) { throw "Invalid ${ParamName}: path cannot be empty." }
+  if ($PathValue -match '[\x00-\x1f]') { throw "Invalid ${ParamName}: control characters are not allowed." }
+  if ($PathValue -match '(^|[\\/])\.\.([\\/]|$)') { throw "Invalid ${ParamName}: path traversal ('..') is not allowed." }
+  return $PathValue.Trim()
+}
+
+$bk = Test-SafePath (Join-Path $env:USERPROFILE ("threat-hunter-yedek\" + (Get-Date -Format 'yyyyMMdd-HHmmss'))) 'BackupDir'
+New-Item -ItemType Directory -Force -Path $bk | Out-Null
+Start-Transcript -LiteralPath (Join-Path $bk 'log.txt') | Out-Null
 $undo = Join-Path $bk 'Undo-Security.txt'
 
 function Ask($q) { $a = Read-Host "`n$q [E/H]"; return ($a -match '^(e|y)') }
-function Note($s) { Add-Content $undo $s }
+function Note($s) { Add-Content -LiteralPath $undo -Value $s -Encoding utf8 }
 
 Write-Host "Yedek klasoru: $bk" -ForegroundColor Cyan
-"# Geri alma komutlari (yonetici PowerShell'de calistirin)" | Out-File $undo
+"# Geri alma komutlari (yonetici PowerShell'de calistirin)" | Out-File -LiteralPath $undo -Encoding utf8
 
 # --- Mevcut durumu yedekle ---
-Get-MpPreference | Out-File (Join-Path $bk 'MpPreference-before.txt')
-reg export "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" (Join-Path $bk 'HKCU-Run.reg') /y | Out-Null
-reg export "HKLM\System\CurrentControlSet\Control\Remote Assistance" (Join-Path $bk 'RemoteAssistance.reg') /y | Out-Null
+Get-MpPreference | Out-File -LiteralPath (Join-Path $bk 'MpPreference-before.txt') -Encoding utf8
+reg export "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" "$(Join-Path $bk 'HKCU-Run.reg')" /y | Out-Null
+reg export "HKLM\System\CurrentControlSet\Control\Remote Assistance" "$(Join-Path $bk 'RemoteAssistance.reg')" /y | Out-Null
 
 # 1) SMBv1 ozelligi (WannaCry vb. tarafindan istismar edilen eski protokol)
 if ((Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol).State -eq 'Enabled') {
@@ -85,10 +94,14 @@ if ($found -and (Ask "6) Dosyasi silinmis baslangic kayitlari: $($found -join ',
 
 # 7) Oksuz hizmetler (programi kaldirilmis, exe yok)
 $svcOrphans = 'EasyAntiCheat','EasyAntiCheat_EOS','EABackgroundService','HuaweiHiSuiteService64.exe'
-$svcFound = $svcOrphans | ? { $s = Get-CimInstance Win32_Service -Filter "Name='$_'"; $exe = Get-ExePath $s.PathName; $s -and $exe -and -not (Test-Path -LiteralPath $exe) }
+$svcFound = $svcOrphans | ? { $_ -match '^[A-Za-z0-9._-]+$' } | ? { $s = Get-CimInstance Win32_Service -Filter "Name='$_'"; $exe = Get-ExePath $s.PathName; $s -and $exe -and -not (Test-Path -LiteralPath $exe) }
 if ($svcFound -and (Ask "7) Exe dosyasi olmayan hizmetler: $($svcFound -join ', '). Silinsin mi? (kayit defteri yedegi alinir)")) {
-  foreach ($s in $svcFound) { reg export "HKLM\SYSTEM\CurrentControlSet\Services\$s" (Join-Path $bk "svc-$s.reg") /y | Out-Null
-    sc.exe delete $s | Out-Null; Note "reg import `"$bk\svc-$s.reg`"  (sonra yeniden baslatin)" }
+  foreach ($s in $svcFound) {
+    $regOut = Join-Path $bk "svc-$s.reg"
+    reg export "HKLM\SYSTEM\CurrentControlSet\Services\$s" "$regOut" /y | Out-Null
+    sc.exe delete "$s" | Out-Null
+    Note "reg import `"$regOut`"  (sonra yeniden baslatin)"
+  }
   Write-Host "  Hizmetler silindi." -ForegroundColor Green }
 
 # 8) Oksuz Lenovo Vantage gorevleri
@@ -97,9 +110,13 @@ $tFound = $tasks | ? { $t = Get-ScheduledTask -TaskPath $_.P -TaskName $_.N -Err
   $exe = if ($t -and $t.Actions) { Get-ExePath (($t.Actions[0].Execute) -replace '\\\\','\') } else { $null }
   $t -and $exe -and -not (Test-Path -LiteralPath $exe) }
 if ($tFound -and (Ask "8) Dosyasi olmayan Lenovo Vantage gorevleri: $(($tFound | % { $_.N }) -join ', '). Silinsin mi?")) {
-  foreach ($t in $tFound) { Export-ScheduledTask -TaskPath $t.P -TaskName $t.N | Out-File (Join-Path $bk "task-$($t.N).xml")
+  foreach ($t in $tFound) {
+    $safeTaskName = [regex]::Replace([string]$t.N, '[^A-Za-z0-9._-]', '_')
+    $taskXml = Join-Path $bk "task-$safeTaskName.xml"
+    Export-ScheduledTask -TaskPath $t.P -TaskName $t.N | Out-File -LiteralPath $taskXml -Encoding utf8
     Unregister-ScheduledTask -TaskPath $t.P -TaskName $t.N -Confirm:$false
-    Note "Register-ScheduledTask -Xml (Get-Content `"$bk\task-$($t.N).xml`" -Raw) -TaskName '$($t.N)' -TaskPath '$($t.P)'" }
+    Note "Register-ScheduledTask -Xml (Get-Content -LiteralPath `"$taskXml`" -Raw) -TaskName '$($t.N)' -TaskPath '$($t.P)'"
+  }
   Write-Host "  Gorevler silindi." -ForegroundColor Green }
 
 Stop-Transcript | Out-Null

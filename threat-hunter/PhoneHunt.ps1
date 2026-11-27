@@ -14,15 +14,42 @@ $ErrorActionPreference = 'SilentlyContinue'
 [Threading.Thread]::CurrentThread.CurrentCulture   = [Globalization.CultureInfo]::InvariantCulture
 [Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::InvariantCulture
 
-if (-not (Test-Path $Adb)) {
+function Test-SafePath([string]$PathValue, [string]$ParamName = 'Path') {
+  if ([string]::IsNullOrWhiteSpace($PathValue)) { throw "Invalid ${ParamName}: path cannot be empty." }
+  if ($PathValue -match '[\x00-\x1f]') { throw "Invalid ${ParamName}: control characters are not allowed." }
+  if ($PathValue -match '(^|[\\/])\.\.([\\/]|$)') { throw "Invalid ${ParamName}: path traversal ('..') is not allowed." }
+  return $PathValue.Trim()
+}
+function Format-ShArg([string]$Value) {
+  return "'" + (([string]$Value -replace '[\x00-\x1f]', '') -replace "'", "'\\''") + "'"
+}
+function Protect-CsvField([object]$Value) {
+  $s = ([string]$Value -replace '[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]', ' ').Trim()
+  if ($s -match '^[=+\-@\t]') { return "'" + $s }
+  return $s
+}
+function ConvertTo-SafeHtml([object]$Value) {
+  return [System.Net.WebUtility]::HtmlEncode(([string]$Value -replace '[\x00-\x08\x0b\x0c\x0e-\x1f]', ''))
+}
+
+$Adb = Test-SafePath $Adb 'Adb'
+$OutDir = Test-SafePath $OutDir 'OutDir'
+if ($BaselinePath) { $BaselinePath = Test-SafePath $BaselinePath 'BaselinePath' }
+if ($Serial -and $Serial -notmatch '^[A-Za-z0-9._:-]+$') {
+  Write-Host "Gecersiz cihaz seri numarasi: $Serial" -ForegroundColor Red
+  exit 2
+}
+if ($WaitSeconds -lt 1 -or $WaitSeconds -gt 600) { $WaitSeconds = 60 }
+
+if (-not (Test-Path -LiteralPath $Adb)) {
   Write-Host "adb bulunamadi: $Adb" -ForegroundColor Red
   Write-Host "Google platform-tools gerekli: https://developer.android.com/tools/releases/platform-tools"
   exit 2
 }
-$sig = Get-AuthenticodeSignature $Adb
+$sig = Get-AuthenticodeSignature -LiteralPath $Adb
 if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Google') { Write-Host "adb imzasi Google degil, calistirilmiyor." -ForegroundColor Red; exit 3 }
 
-New-Item -ItemType Directory -Force $OutDir, (Join-Path $OutDir 'raw') | Out-Null
+New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'raw') | Out-Null
 & $Adb start-server 2>$null | Out-Null
 
 # ---- wait for an authorized device
@@ -49,7 +76,11 @@ function Red($s) {
   $s = [regex]::Replace($s, '[\w\.\-+]+@[\w\-]+\.[\w\.\-]+', { param($m) if (-not $script:acctMap.ContainsKey($m.Value)) { $script:acctMap[$m.Value] = "<hesap-$($script:acctMap.Count + 1)>" }; $script:acctMap[$m.Value] })
   [regex]::Replace($s, '-?\d{1,3}\.\d{4,}\s*,\s*-?\d{1,3}\.\d{4,}', '<konum>')
 }
-function Raw($name, $text) { (Red (($text | Out-String))) | Out-File (Join-Path $OutDir "raw\$name.txt") -Encoding utf8 }
+function Raw($name, $text) {
+  $safeName = [regex]::Replace([string]$name, '[^A-Za-z0-9._-]', '_')
+  if (-not $safeName) { $safeName = 'raw' }
+  (Red (($text | Out-String))) | Out-File -LiteralPath (Join-Path $OutDir "raw\$safeName.txt") -Encoding utf8
+}
 $findings = New-Object System.Collections.ArrayList
 $mitreMap = @{
   Cihaz            = 'T1426'
@@ -156,7 +187,7 @@ $sysSet = @{}; foreach ($l in (Sh 'pm list packages -s')) { $sysSet[($l -replace
 $rows = foreach ($l in (Sh 'pm list packages -f -i -U')) {
   if ($l -match '^package:(.+)=([^=\s]+)\s+installer=(\S*)\s+uid:(\d+)') {
     [pscustomobject]@{ Path = $matches[1]; Pkg = $matches[2]; Installer = $matches[3]; Uid = [int]$matches[4]; Sys = $sysSet.ContainsKey($matches[2]) } } }
-$rows | Export-Csv (Join-Path $OutDir 'raw\packages.csv') -NoTypeInformation -Encoding utf8
+($rows | ForEach-Object { [pscustomobject]@{ Path = (Protect-CsvField $_.Path); Pkg = (Protect-CsvField $_.Pkg); Installer = (Protect-CsvField $_.Installer); Uid = $_.Uid; Sys = $_.Sys } }) | Export-Csv -LiteralPath (Join-Path $OutDir 'raw\packages.csv') -NoTypeInformation -Encoding utf8
 $third = @($rows | Where-Object { -not $_.Sys })
 $thirdByPkg = @{}; foreach ($r in $third) { $thirdByPkg[$r.Pkg] = $r }
 $launcher = @{}; foreach ($l in (Sh 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER')) { if ($l -match '^\s*([\w\.]+)/') { $launcher[$matches[1]] = 1 } }
@@ -178,7 +209,7 @@ $detail = New-Object System.Collections.ArrayList
 $i = 0
 foreach ($r in $third) {
   $i++; if ($i % 15 -eq 0) { Write-Host "      $i / $($third.Count)" }
-  $d = $pkgDump[$r.Pkg]; if (-not $d) { $d = ShS "dumpsys package $($r.Pkg)" }
+  $d = $pkgDump[$r.Pkg]; if (-not $d) { $d = ShS ("dumpsys package " + (Format-ShArg $r.Pkg)) }
   $granted = @([regex]::Matches($d, 'android\.permission\.([A-Z_]+): granted=true') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
   $dang = @($granted | Where-Object { $_ -in $danger })
   $first = ([regex]::Match($d, 'firstInstallTime=(\S+ \S+)')).Groups[1].Value
@@ -194,7 +225,7 @@ foreach ($r in $third) {
   if ($noIcon -and $r.Pkg -notlike 'org.chromium.webapk.*') { Add-Finding 'Medium' 'Gizli' $r.Pkg "Uygulama cekmecesinde simgesi yok | kaynak=$origin$(if ($dang) { ' | izinler: ' + ($dang -join ',') })" }
   if ($r.Pkg -match $masq) { Add-Finding 'Medium' 'Taklit' $r.Pkg 'Paket adi sistem bileseni gibi gorunuyor ama sistem uygulamasi degil' }
 }
-$detail | Export-Csv (Join-Path $OutDir 'raw\thirdparty.csv') -NoTypeInformation -Encoding utf8
+($detail | ForEach-Object { [pscustomobject]@{ Pkg = (Protect-CsvField $_.Pkg); Version = (Protect-CsvField $_.Version); Origin = (Protect-CsvField $_.Origin); Installer = (Protect-CsvField $_.Installer); FirstInstall = (Protect-CsvField $_.FirstInstall); NoIcon = $_.NoIcon; Dangerous = (Protect-CsvField $_.Dangerous) } }) | Export-Csv -LiteralPath (Join-Path $OutDir 'raw\thirdparty.csv') -NoTypeInformation -Encoding utf8
 
 # ================= 4. High-power capabilities
 Write-Host "[4/10] Yuksek yetkiler (erisilebilirlik, bildirim, klavye, yonetici)..."
@@ -229,7 +260,7 @@ foreach ($op in $opSev.Keys) { $hold = @(Sh "appops query-op $op allow" | ForEac
 Write-Host "[6/10] Ag: VPN, hotspot, dinleyen portlar..."
 $vpnApps = @(Sh 'cmd package query-services --brief -a android.net.VpnService' | ForEach-Object { if ($_ -match '^\s*([\w\.]+)/') { $matches[1] } } | Sort-Object -Unique)
 foreach ($v in $vpnApps) { if ($v -notmatch $vendor) {
-  $act = (Sh "appops get $v ACTIVATE_VPN") -join ' '
+  $act = (Sh ("appops get " + (Format-ShArg $v) + " ACTIVATE_VPN")) -join ' '
   $last = if ($act -match 'time=\+([^;\s]+)') { "son kullanim $($matches[1]) once" } else { 'hic etkinlestirilmemis' }
   Add-Finding 'Low' 'VPN' $v "VPN uygulamasi ($last). Acikken tum trafiginiz bu saglayicidan gecer; ucretsiz/bilinmeyen saglayicilarda risklidir" } }
 $ifaces = (Sh 'ip -o addr show') -join "`n"; Raw 'ifaces' ($ifaces -replace 'inet6? [0-9a-f\.:]+/\d+', 'inet <ip>')
@@ -313,17 +344,17 @@ $hashes = New-Object System.Collections.ArrayList
 $hashMap = @{}
 for ($idx = 0; $idx -lt $third.Count; $idx += 25) {
   $chunk = $third[$idx..([math]::Min($idx + 24, $third.Count - 1))]
-  $quoted = ($chunk | ForEach-Object { "'" + ($_.Path -replace "'", "'\\''") + "'" }) -join ' '
+  $quoted = ($chunk | ForEach-Object { Format-ShArg $_.Path }) -join ' '
   foreach ($hl in (Sh "sha256sum $quoted 2>/dev/null")) {
     if ($hl -match '^([0-9a-fA-F]{64})\s+(.+)$') { $hashMap[$matches[2].Trim()] = $matches[1].ToLower() }
   }
 }
 foreach ($r in $third) {
   $path = $r.Path
-  $h = if ($hashMap.ContainsKey($path)) { $hashMap[$path] } else { (ShS "sha256sum '$path' 2>/dev/null").Trim().Split(' ')[0] }
-  [void]$hashes.Add([pscustomobject]@{ Pkg = $r.Pkg; Path = $path; Sha256 = $h })
+  $h = if ($hashMap.ContainsKey($path)) { $hashMap[$path] } else { (ShS ("sha256sum " + (Format-ShArg $path) + " 2>/dev/null")).Trim().Split(' ')[0] }
+  [void]$hashes.Add([pscustomobject]@{ Pkg = (Protect-CsvField $r.Pkg); Path = (Protect-CsvField $path); Sha256 = (Protect-CsvField $h) })
 }
-$hashes | Export-Csv (Join-Path $OutDir 'raw\apk-sha256.csv') -NoTypeInformation -Encoding utf8
+$hashes | Export-Csv -LiteralPath (Join-Path $OutDir 'raw\apk-sha256.csv') -NoTypeInformation -Encoding utf8
 Add-Finding 'Info' 'Imza' 'APK ozetleri' "$($hashes.Count) ucuncu taraf APK icin SHA-256 kaydedildi (raw\apk-sha256.csv). Dogrulamak icin bilinen-iyi ozetlerle karsilastirin."
 # 10d. Process cross-check: running processes owned by third-party apps that have no launcher icon and hold dangerous permissions
 $ps = Sh 'ps -A -o USER,NAME'; Raw 'processes' $ps
@@ -378,7 +409,7 @@ function Compare-HuntBaseline($currentFindings, $baselineFindings) {
 }
 $order = @{ High = 0; Medium = 1; Low = 2; Info = 3 }
 $sorted = @($findings | Sort-Object { $order[$_.Severity] }, Category, Item)
-ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File (Join-Path $OutDir 'findings.json') -Encoding utf8
+ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath (Join-Path $OutDir 'findings.json') -Encoding utf8
 
 $effectiveBaseline = if ($BaselinePath) { $BaselinePath } else { Join-Path $OutDir 'baseline.json' }
 $baselineDiff = $null
@@ -386,12 +417,12 @@ if (Test-Path -LiteralPath $effectiveBaseline) {
   $baselineRaw = Get-Content -LiteralPath $effectiveBaseline -Raw -Encoding utf8 | ConvertFrom-Json
   $baselineItems = if ($null -eq $baselineRaw) { @() } else { @($baselineRaw) }
   $baselineDiff = Compare-HuntBaseline $sorted $baselineItems
-  ConvertTo-Json -InputObject $baselineDiff -Depth 4 | Out-File (Join-Path $OutDir 'baseline-diff.json') -Encoding utf8
+  ConvertTo-Json -InputObject $baselineDiff -Depth 4 | Out-File -LiteralPath (Join-Path $OutDir 'baseline-diff.json') -Encoding utf8
 }
 if ($SaveBaseline) {
   $baseParent = Split-Path -Path $effectiveBaseline -Parent
   if ($baseParent -and -not (Test-Path -LiteralPath $baseParent)) { New-Item -ItemType Directory -Force -Path $baseParent | Out-Null }
-  ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File $effectiveBaseline -Encoding utf8
+  ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath $effectiveBaseline -Encoding utf8
 }
 
 $cnt = @{}; foreach ($k in 'High', 'Medium', 'Low', 'Info') { $cnt[$k] = @($sorted | Where-Object Severity -eq $k).Count }
@@ -408,11 +439,12 @@ $execSummary = [pscustomobject]@{
   Counts = [pscustomobject]@{ High = $cnt.High; Medium = $cnt.Medium; Low = $cnt.Low; Info = $cnt.Info }
   BaselineDiff = $diffSummary
 }
-ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File (Join-Path $OutDir 'summary.json') -Encoding utf8
-$diffBanner = if ($baselineDiff) { "<div class='badge'>Baseline Diff: NEW $($baselineDiff.NewCount) | PERSISTENT $($baselineDiff.PersistentCount) | RESOLVED $($baselineDiff.ResolvedCount)</div>" } else { '' }
-$htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$($_.Severity)</td><td>$($_.Category)</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$_.Item))</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$_.Detail))</td></tr>" }) -join "`n"
-$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><title>PhoneHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>PhoneHunt Executive Summary</h1><div class='badge'>RiskScore: $riskScore / 100 ($riskLevel) | Yuksek: $($cnt.High) | Orta: $($cnt.Medium) | Dusuk: $($cnt.Low) | Bilgi: $($cnt.Info)</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
-$htmlReport | Out-File (Join-Path $OutDir 'summary.html') -Encoding utf8
+ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File -LiteralPath (Join-Path $OutDir 'summary.json') -Encoding utf8
+$diffBanner = if ($baselineDiff) { "<div class='badge'>Baseline Diff: NEW $([int]$baselineDiff.NewCount) | PERSISTENT $([int]$baselineDiff.PersistentCount) | RESOLVED $([int]$baselineDiff.ResolvedCount)</div>" } else { '' }
+$htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$(ConvertTo-SafeHtml $_.Severity)</td><td>$(ConvertTo-SafeHtml $_.Category)</td><td>$(ConvertTo-SafeHtml $_.Item)</td><td>$(ConvertTo-SafeHtml $_.Detail)</td></tr>" }) -join "`n"
+$safeRiskLevel = ConvertTo-SafeHtml $riskLevel
+$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=`"default-src 'none'; style-src 'unsafe-inline'`"><title>PhoneHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>PhoneHunt Executive Summary</h1><div class='badge'>RiskScore: $([int]$riskScore) / 100 ($safeRiskLevel) | Yuksek: $([int]$cnt.High) | Orta: $([int]$cnt.Medium) | Dusuk: $([int]$cnt.Low) | Bilgi: $([int]$cnt.Info)</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
+$htmlReport | Out-File -LiteralPath (Join-Path $OutDir 'summary.html') -Encoding utf8
 $rep = New-Object System.Collections.ArrayList
 [void]$rep.Add("TELEFON TEHDIT TARAMASI - $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
 [void]$rep.Add("Cihaz: $($p['ro.product.model'])  Android $($p['ro.build.version.release'])  yama $($p['ro.build.version.security_patch'])")
@@ -420,7 +452,7 @@ $rep = New-Object System.Collections.ArrayList
 if ($baselineDiff) { [void]$rep.Add("BaselineDiff: NEW=$($baselineDiff.NewCount) PERSISTENT=$($baselineDiff.PersistentCount) RESOLVED=$($baselineDiff.ResolvedCount)") }
 [void]$rep.Add("Not: Salt-okunur. Root olmadan uygulama ici veriler, kullanici sertifikalari ve sistem dosyalari okunamaz.")
 foreach ($sev in 'High', 'Medium', 'Low', 'Info') { $g = @($sorted | Where-Object Severity -eq $sev); if ($g) { [void]$rep.Add(""); [void]$rep.Add("== $sev ($($g.Count))"); foreach ($f in $g) { [void]$rep.Add("[$($f.Category)] $($f.Item)"); [void]$rep.Add("    $($f.Detail)") } } }
-$rep | Out-File (Join-Path $OutDir 'rapor.txt') -Encoding utf8
+$rep | Out-File -LiteralPath (Join-Path $OutDir 'rapor.txt') -Encoding utf8
 Write-Host ("Bitti. RiskScore={0}/100 ({1}) Yuksek={2} Orta={3} Dusuk={4} Bilgi={5}" -f $riskScore, $riskLevel, $cnt.High, $cnt.Medium, $cnt.Low, $cnt.Info) -ForegroundColor Green
 if ($baselineDiff) { Write-Host ("Baseline diff: NEW={0} PERSISTENT={1} RESOLVED={2}" -f $baselineDiff.NewCount, $baselineDiff.PersistentCount, $baselineDiff.ResolvedCount) }
 Write-Host "Rapor: $(Join-Path $OutDir 'rapor.txt')"

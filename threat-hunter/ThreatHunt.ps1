@@ -8,10 +8,28 @@ param(
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
-# Turkish locale breaks case-insensitive matching (I/Ä±). Force invariant culture.
+# Turkish locale breaks case-insensitive matching (I/ı). Force invariant culture.
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 [Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::InvariantCulture
-New-Item -ItemType Directory -Force $OutDir | Out-Null
+
+function Test-SafePath([string]$PathValue, [string]$ParamName = 'Path') {
+    if ([string]::IsNullOrWhiteSpace($PathValue)) { throw "Invalid ${ParamName}: path cannot be empty." }
+    if ($PathValue -match '[\x00-\x1f]') { throw "Invalid ${ParamName}: control characters are not allowed." }
+    if ($PathValue -match '(^|[\\/])\.\.([\\/]|$)') { throw "Invalid ${ParamName}: path traversal ('..') is not allowed." }
+    return $PathValue.Trim()
+}
+function ConvertTo-SafeHtml([object]$Value) {
+    return [System.Net.WebUtility]::HtmlEncode(([string]$Value -replace '[\x00-\x08\x0b\x0c\x0e-\x1f]', ''))
+}
+function Protect-CsvField([object]$Value) {
+    $s = ([string]$Value -replace '[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]', ' ').Trim()
+    if ($s -match '^[=+\-@\t]') { return "'" + $s }
+    return $s
+}
+
+$OutDir = Test-SafePath $OutDir 'OutDir'
+if ($BaselinePath) { $BaselinePath = Test-SafePath $BaselinePath 'BaselinePath' }
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $findings = New-Object System.Collections.ArrayList
 $sigCache = @{}
 
@@ -210,7 +228,7 @@ $rdp = (Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server
 if ($rdp -eq 0) { Add-Finding 'Medium' 'Posture' 'RDP' 'Remote Desktop ENABLED' }
 
 Write-Host "[10/11] Hosts, proxy, DNS, accounts..."
-Get-Content "$env:windir\System32\drivers\etc\hosts" | Where-Object { $_ -match '^\s*\d' -and $_ -notmatch '^\s*(127\.0\.0\.1|::1)\s+localhost' } | ForEach-Object { Add-Finding 'Medium' 'Hosts' 'hosts entry' $_ }
+Get-Content -LiteralPath "$env:windir\System32\drivers\etc\hosts" | Where-Object { $_ -match '^\s*\d' -and $_ -notmatch '^\s*(127\.0\.0\.1|::1)\s+localhost' } | ForEach-Object { Add-Finding 'Medium' 'Hosts' 'hosts entry' $_ }
 $ie = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 if ($ie.ProxyEnable -eq 1) { Add-Finding 'Medium' 'Proxy' 'User proxy' $ie.ProxyServer }
 if ($ie.AutoConfigURL) { Add-Finding 'Medium' 'Proxy' 'PAC URL' $ie.AutoConfigURL }
@@ -222,12 +240,12 @@ Get-ChildItem 'Cert:\CurrentUser\Root','Cert:\LocalMachine\Root' | Where-Object 
 Write-Host "[11/11] Browser extensions & PowerShell history..."
 $extRoots = "$env:LOCALAPPDATA\Google\Chrome\User Data","$env:LOCALAPPDATA\Microsoft\Edge\User Data","$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\User Data"
 foreach ($r in $extRoots) { Get-ChildItem "$r\*\Extensions\*\*\manifest.json" | ForEach-Object {
-    $m = Get-Content $_.FullName -Raw | ConvertFrom-Json
+    $m = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
     $perms = (@($m.permissions) + @($m.host_permissions)) -join ','
     $sev = if ($perms -match '<all_urls>|\*://\*/\*|webRequest|nativeMessaging|debugger|cookies') { 'Low' } else { 'Info' }
     Add-Finding $sev 'BrowserExt' "$($m.name) [$($_.Directory.Parent.Name)]" "perms=$perms" } }
 $hist = "$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"
-if (Test-Path $hist) { Select-String -Path $hist -Pattern $suspCmd | Select-Object -Last 20 | ForEach-Object { Add-Finding 'Medium' 'PSHistory' "line $($_.LineNumber)" $_.Line } }
+if (Test-Path -LiteralPath $hist) { Select-String -LiteralPath $hist -Pattern $suspCmd | Select-Object -Last 20 | ForEach-Object { Add-Finding 'Medium' 'PSHistory' "line $($_.LineNumber)" $_.Line } }
 # Security log: new services / failed logons (needs admin; silently skipped otherwise)
 Get-WinEvent -FilterHashtable @{LogName='System'; Id=7045; StartTime=(Get-Date).AddDays(-30)} -MaxEvents 30 | ForEach-Object { Add-Finding 'Low' 'EventLog' 'New service installed' "$($_.TimeCreated) $($_.Properties[0].Value) -> $($_.Properties[1].Value)" }
 $fail = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625; StartTime=(Get-Date).AddDays(-7)} -MaxEvents 500).Count
@@ -282,8 +300,8 @@ $lowCnt = @($sorted | Where-Object Severity -eq 'Low').Count
 $infoCnt = @($sorted | Where-Object Severity -eq 'Info').Count
 $riskScore = Get-RiskScore $highCnt $medCnt $lowCnt
 $riskLevel = if ($riskScore -ge 70) { 'CRITICAL' } elseif ($riskScore -ge 40) { 'ELEVATED' } elseif ($riskScore -ge 15) { 'LOW' } else { 'CLEAN' }
-ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File (Join-Path $OutDir 'findings.json') -Encoding utf8
-$sorted | Format-Table -AutoSize -Wrap | Out-String -Width 400 | Out-File (Join-Path $OutDir 'findings.txt') -Encoding utf8
+ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath (Join-Path $OutDir 'findings.json') -Encoding utf8
+$sorted | Format-Table -AutoSize -Wrap | Out-String -Width 400 | Out-File -LiteralPath (Join-Path $OutDir 'findings.txt') -Encoding utf8
 
 $effectiveBaseline = if ($BaselinePath) { $BaselinePath } else { Join-Path $OutDir 'baseline.json' }
 $baselineDiff = $null
@@ -291,12 +309,12 @@ if (Test-Path -LiteralPath $effectiveBaseline) {
     $baselineRaw = Get-Content -LiteralPath $effectiveBaseline -Raw -Encoding utf8 | ConvertFrom-Json
     $baselineItems = if ($null -eq $baselineRaw) { @() } else { @($baselineRaw) }
     $baselineDiff = Compare-HuntBaseline $sorted $baselineItems
-    ConvertTo-Json -InputObject $baselineDiff -Depth 4 | Out-File (Join-Path $OutDir 'baseline-diff.json') -Encoding utf8
+    ConvertTo-Json -InputObject $baselineDiff -Depth 4 | Out-File -LiteralPath (Join-Path $OutDir 'baseline-diff.json') -Encoding utf8
 }
 if ($SaveBaseline) {
     $baseParent = Split-Path -Path $effectiveBaseline -Parent
     if ($baseParent -and -not (Test-Path -LiteralPath $baseParent)) { New-Item -ItemType Directory -Force -Path $baseParent | Out-Null }
-    ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File $effectiveBaseline -Encoding utf8
+    ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath $effectiveBaseline -Encoding utf8
 }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -309,11 +327,12 @@ $execSummary = [pscustomobject]@{
     Counts = [pscustomobject]@{ High = $highCnt; Medium = $medCnt; Low = $lowCnt; Info = $infoCnt }
     BaselineDiff = $diffSummary
 }
-ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File (Join-Path $OutDir 'summary.json') -Encoding utf8
-$diffBanner = if ($baselineDiff) { "<div class='badge'>Baseline Diff: NEW $($baselineDiff.NewCount) | PERSISTENT $($baselineDiff.PersistentCount) | RESOLVED $($baselineDiff.ResolvedCount)</div>" } else { '' }
-$htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$($_.Severity)</td><td>$($_.Category)</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$_.Item))</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$_.Detail))</td></tr>" }) -join "`n"
-$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><title>ThreatHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>ThreatHunt Executive Summary</h1><div class='badge'>RiskScore: $riskScore / 100 ($riskLevel) | High: $highCnt | Medium: $medCnt | Low: $lowCnt | Info: $infoCnt</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
-$htmlReport | Out-File (Join-Path $OutDir 'summary.html') -Encoding utf8
+ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File -LiteralPath (Join-Path $OutDir 'summary.json') -Encoding utf8
+$diffBanner = if ($baselineDiff) { "<div class='badge'>Baseline Diff: NEW $([int]$baselineDiff.NewCount) | PERSISTENT $([int]$baselineDiff.PersistentCount) | RESOLVED $([int]$baselineDiff.ResolvedCount)</div>" } else { '' }
+$htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$(ConvertTo-SafeHtml $_.Severity)</td><td>$(ConvertTo-SafeHtml $_.Category)</td><td>$(ConvertTo-SafeHtml $_.Item)</td><td>$(ConvertTo-SafeHtml $_.Detail)</td></tr>" }) -join "`n"
+$safeRiskLevel = ConvertTo-SafeHtml $riskLevel
+$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=`"default-src 'none'; style-src 'unsafe-inline'`"><title>ThreatHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>ThreatHunt Executive Summary</h1><div class='badge'>RiskScore: $([int]$riskScore) / 100 ($safeRiskLevel) | High: $([int]$highCnt) | Medium: $([int]$medCnt) | Low: $([int]$lowCnt) | Info: $([int]$infoCnt)</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
+$htmlReport | Out-File -LiteralPath (Join-Path $OutDir 'summary.html') -Encoding utf8
 Write-Host ("Done. Admin={0}  RiskScore={1}/100 ({2})  High={3} Medium={4} Low={5} Info={6}" -f $isAdmin, $riskScore, $riskLevel, $highCnt, $medCnt, $lowCnt, $infoCnt)
 if ($baselineDiff) { Write-Host ("Baseline diff: NEW={0} PERSISTENT={1} RESOLVED={2}" -f $baselineDiff.NewCount, $baselineDiff.PersistentCount, $baselineDiff.ResolvedCount) }
 Write-Host "Results: $OutDir"
