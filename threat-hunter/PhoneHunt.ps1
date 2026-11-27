@@ -14,25 +14,69 @@ $ErrorActionPreference = 'SilentlyContinue'
 [Threading.Thread]::CurrentThread.CurrentCulture   = [Globalization.CultureInfo]::InvariantCulture
 [Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::InvariantCulture
 
-function Test-SafePath([string]$PathValue, [string]$ParamName = 'Path') {
+function Assert-NotSymlink([string]$TargetPath, [string]$ParamName = 'Path') {
+  if ([string]::IsNullOrWhiteSpace($TargetPath)) { return }
+  $resolved = if (-not [IO.Path]::IsPathRooted($TargetPath) -and $PWD -and $PWD.Provider.Name -eq 'FileSystem') { Join-Path $PWD.ProviderPath $TargetPath } else { $TargetPath }
+  $full = [IO.Path]::GetFullPath($resolved)
+  if ([IO.File]::Exists($full) -or [IO.Directory]::Exists($full)) {
+    if (([IO.File]::GetAttributes($full) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "Invalid ${ParamName}: symbolic links and reparse points are not allowed ($full)."
+    }
+  }
+  $parent = Split-Path -Path $full -Parent
+  if ($parent -and [IO.Directory]::Exists($parent)) {
+    if (([IO.File]::GetAttributes($parent) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "Invalid ${ParamName}: parent directory cannot be a symbolic link or reparse point ($parent)."
+    }
+  }
+}
+function Test-SafePath([string]$PathValue, [string]$ParamName = 'Path', [switch]$AllowSymlink) {
   if ([string]::IsNullOrWhiteSpace($PathValue)) { throw "Invalid ${ParamName}: path cannot be empty." }
   if ($PathValue -match '[\x00-\x1f]') { throw "Invalid ${ParamName}: control characters are not allowed." }
   if ($PathValue -match '(^|[\\/])\.\.([\\/]|$)') { throw "Invalid ${ParamName}: path traversal ('..') is not allowed." }
-  return $PathValue.Trim()
+  $trimmed = $PathValue.Trim()
+  if ($trimmed -match '^\\\\[.?]\\') { throw "Invalid ${ParamName}: Windows device paths are not allowed." }
+  if (-not $AllowSymlink) { Assert-NotSymlink $trimmed $ParamName }
+  return $trimmed
+}
+function Get-SafeOutputPath([string]$BaseDir, [string]$RelativeName, [string]$ParamName = 'OutputPath') {
+  $validatedBase = Test-SafePath $BaseDir 'OutDir'
+  $resolvedBase = if (-not [IO.Path]::IsPathRooted($validatedBase) -and $PWD -and $PWD.Provider.Name -eq 'FileSystem') { Join-Path $PWD.ProviderPath $validatedBase } else { $validatedBase }
+  $safeBase = [IO.Path]::GetFullPath($resolvedBase).TrimEnd('\', '/')
+  $basePrefix = $safeBase + [IO.Path]::DirectorySeparatorChar
+  $safeRel = Test-SafePath $RelativeName $ParamName -AllowSymlink
+  if ([IO.Path]::IsPathRooted($safeRel)) {
+    throw "Invalid ${ParamName}: output path must be relative."
+  }
+  $candidate = [IO.Path]::GetFullPath((Join-Path $basePrefix $safeRel))
+  if (-not $candidate.StartsWith($basePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Invalid ${ParamName}: resolved output path escapes base directory."
+  }
+  Assert-NotSymlink $candidate $ParamName
+  if ([IO.Directory]::Exists($candidate)) {
+    throw "Invalid ${ParamName}: expected a file path, got a directory ($candidate)."
+  }
+  return $candidate
 }
 function Format-ShArg([string]$Value) {
   return "'" + (([string]$Value -replace '[\x00-\x1f]', '') -replace "'", "'\''") + "'"
 }
 function Protect-CsvField([object]$Value) {
-  $s = ([string]$Value -replace '[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]', ' ').Trim()
-  if ($s -match '^[=+\-@\t]') { return "'" + $s }
+  if ($null -eq $Value) { return '' }
+  $raw = [string]$Value
+  $hasFormulaPrefix = ($raw -match '^[\t\r]') -or ($raw -match '^\s*[=+\-@\t\r]')
+  $s = ($raw -replace '[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]', ' ').Trim()
+  if ($hasFormulaPrefix -or $s -match '^[=+\-@\t]') { return "'" + $s }
   return $s
 }
 function ConvertTo-SafeHtml([object]$Value) {
-  return [System.Net.WebUtility]::HtmlEncode(([string]$Value -replace '[\x00-\x08\x0b\x0c\x0e-\x1f]', ''))
+  if ($null -eq $Value) { return '' }
+  $clean = ([string]$Value -replace '[\x00-\x08\x0b\x0c\x0e-\x1f]', '')
+  $encoded = [System.Net.WebUtility]::HtmlEncode($clean)
+  return ($encoded -replace "'", '&#39;')
 }
 
-$Adb = Test-SafePath $Adb 'Adb'
+$Adb = Test-SafePath $Adb 'Adb' -AllowSymlink
 $OutDir = Test-SafePath $OutDir 'OutDir'
 if ($BaselinePath) { $BaselinePath = Test-SafePath $BaselinePath 'BaselinePath' }
 if ($Serial -and $Serial -notmatch '^[A-Za-z0-9._:-]+$') {
@@ -44,7 +88,7 @@ if ($WaitSeconds -lt 1 -or $WaitSeconds -gt 600) { $WaitSeconds = 60 }
 if (-not (Test-Path -LiteralPath $Adb) -and -not $PSBoundParameters.ContainsKey('Adb')) {
   $adbCmd = Get-Command adb -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
   if ($adbCmd -and $adbCmd.Source) {
-    $Adb = Test-SafePath $adbCmd.Source 'Adb'
+    $Adb = Test-SafePath $adbCmd.Source 'Adb' -AllowSymlink
   }
 }
 if (-not (Test-Path -LiteralPath $Adb)) {
@@ -58,6 +102,8 @@ $isGoogleSigner = ($subj -match '(^|,\s*)CN=("?Google LLC"?)(,|$)') -and ($subj 
 if (-not $sig -or $sig.Status -ne 'Valid' -or -not $isGoogleSigner) { Write-Host "adb imzasi Google LLC degil veya gecersiz, calistirilmiyor." -ForegroundColor Red; exit 3 }
 
 New-Item -ItemType Directory -Force -Path $OutDir, (Join-Path $OutDir 'raw') | Out-Null
+Assert-NotSymlink $OutDir 'OutDir'
+Assert-NotSymlink (Join-Path $OutDir 'raw') 'RawOutDir'
 & $Adb start-server 2>$null | Out-Null
 
 # ---- wait for an authorized device
@@ -86,8 +132,8 @@ function Red($s) {
 }
 function Raw($name, $text) {
   $safeName = [regex]::Replace([string]$name, '[^A-Za-z0-9._-]', '_')
-  if (-not $safeName) { $safeName = 'raw' }
-  (Red (($text | Out-String))) | Out-File -LiteralPath (Join-Path $OutDir "raw\$safeName.txt") -Encoding utf8
+  if (-not $safeName -or $safeName -match '^\.+$') { $safeName = 'raw' }
+  (Red (($text | Out-String))) | Out-File -LiteralPath (Get-SafeOutputPath $OutDir "raw\$safeName.txt" 'RawFile') -Encoding utf8
 }
 $findings = New-Object System.Collections.ArrayList
 $mitreMap = @{
@@ -195,7 +241,7 @@ $sysSet = @{}; foreach ($l in (Sh 'pm list packages -s')) { $sysSet[($l -replace
 $rows = foreach ($l in (Sh 'pm list packages -f -i -U')) {
   if ($l -match '^package:(.+)=([^=\s]+)\s+installer=(\S*)\s+uid:(\d+)') {
     [pscustomobject]@{ Path = $matches[1]; Pkg = $matches[2]; Installer = $matches[3]; Uid = [int]$matches[4]; Sys = $sysSet.ContainsKey($matches[2]) } } }
-($rows | ForEach-Object { [pscustomobject]@{ Path = (Protect-CsvField $_.Path); Pkg = (Protect-CsvField $_.Pkg); Installer = (Protect-CsvField $_.Installer); Uid = $_.Uid; Sys = $_.Sys } }) | Export-Csv -LiteralPath (Join-Path $OutDir 'raw\packages.csv') -NoTypeInformation -Encoding utf8
+($rows | ForEach-Object { [pscustomobject]@{ Path = (Protect-CsvField $_.Path); Pkg = (Protect-CsvField $_.Pkg); Installer = (Protect-CsvField $_.Installer); Uid = $_.Uid; Sys = $_.Sys } }) | Export-Csv -LiteralPath (Get-SafeOutputPath $OutDir 'raw\packages.csv' 'PackagesCsv') -NoTypeInformation -Encoding utf8
 $third = @($rows | Where-Object { -not $_.Sys })
 $thirdByPkg = @{}; foreach ($r in $third) { $thirdByPkg[$r.Pkg] = $r }
 $launcher = @{}; foreach ($l in (Sh 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER')) { if ($l -match '^\s*([\w\.]+)/') { $launcher[$matches[1]] = 1 } }
@@ -233,7 +279,7 @@ foreach ($r in $third) {
   if ($noIcon -and $r.Pkg -notlike 'org.chromium.webapk.*') { Add-Finding 'Medium' 'Gizli' $r.Pkg "Uygulama cekmecesinde simgesi yok | kaynak=$origin$(if ($dang) { ' | izinler: ' + ($dang -join ',') })" }
   if ($r.Pkg -match $masq) { Add-Finding 'Medium' 'Taklit' $r.Pkg 'Paket adi sistem bileseni gibi gorunuyor ama sistem uygulamasi degil' }
 }
-($detail | ForEach-Object { [pscustomobject]@{ Pkg = (Protect-CsvField $_.Pkg); Version = (Protect-CsvField $_.Version); Origin = (Protect-CsvField $_.Origin); Installer = (Protect-CsvField $_.Installer); FirstInstall = (Protect-CsvField $_.FirstInstall); NoIcon = $_.NoIcon; Dangerous = (Protect-CsvField $_.Dangerous) } }) | Export-Csv -LiteralPath (Join-Path $OutDir 'raw\thirdparty.csv') -NoTypeInformation -Encoding utf8
+($detail | ForEach-Object { [pscustomobject]@{ Pkg = (Protect-CsvField $_.Pkg); Version = (Protect-CsvField $_.Version); Origin = (Protect-CsvField $_.Origin); Installer = (Protect-CsvField $_.Installer); FirstInstall = (Protect-CsvField $_.FirstInstall); NoIcon = $_.NoIcon; Dangerous = (Protect-CsvField $_.Dangerous) } }) | Export-Csv -LiteralPath (Get-SafeOutputPath $OutDir 'raw\thirdparty.csv' 'ThirdPartyCsv') -NoTypeInformation -Encoding utf8
 
 # ================= 4. High-power capabilities
 Write-Host "[4/10] Yuksek yetkiler (erisilebilirlik, bildirim, klavye, yonetici)..."
@@ -382,7 +428,7 @@ foreach ($r in $third) {
   $h = if ($hashMap.ContainsKey($path)) { $hashMap[$path] } else { (ShS ("sha256sum -- " + (Format-ShArg $path) + " 2>/dev/null")).Trim().Split(' ')[0] }
   [void]$hashes.Add([pscustomobject]@{ Pkg = (Protect-CsvField $r.Pkg); Path = (Protect-CsvField $path); Sha256 = (Protect-CsvField $h) })
 }
-$hashes | Export-Csv -LiteralPath (Join-Path $OutDir 'raw\apk-sha256.csv') -NoTypeInformation -Encoding utf8
+$hashes | Export-Csv -LiteralPath (Get-SafeOutputPath $OutDir 'raw\apk-sha256.csv' 'ApkSha256Csv') -NoTypeInformation -Encoding utf8
 Add-Finding 'Info' 'Imza' 'APK ozetleri' "$($hashes.Count) ucuncu taraf APK icin SHA-256 kaydedildi (raw\apk-sha256.csv). Dogrulamak icin bilinen-iyi ozetlerle karsilastirin."
 # 10d. Process cross-check: running processes owned by third-party apps that have no launcher icon and hold dangerous permissions
 $ps = Sh 'ps -A -o USER,NAME'; Raw 'processes' $ps
@@ -437,21 +483,31 @@ function Compare-HuntBaseline($currentFindings, $baselineFindings) {
 }
 $order = @{ High = 0; Medium = 1; Low = 2; Info = 3 }
 $sorted = @($findings | Sort-Object { $order[$_.Severity] }, Category, Item)
-ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath (Join-Path $OutDir 'findings.json') -Encoding utf8
+ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'findings.json' 'FindingsJson') -Encoding utf8
 
 $OutRoot = Split-Path -Path $OutDir -Parent
 if (-not $OutRoot) { $OutRoot = $OutDir }
 $effectiveBaseline = if ($BaselinePath) { $BaselinePath } else { Join-Path $OutRoot 'baseline.json' }
+$effectiveBaseline = Test-SafePath $effectiveBaseline 'BaselinePath'
+if (Test-Path -LiteralPath $effectiveBaseline -PathType Container) {
+  throw "Invalid BaselinePath: expected a file path, got a directory ($effectiveBaseline)."
+}
 $baselineDiff = $null
-if (Test-Path -LiteralPath $effectiveBaseline) {
+if (Test-Path -LiteralPath $effectiveBaseline -PathType Leaf) {
+  Assert-NotSymlink $effectiveBaseline 'BaselinePath'
   $baselineRaw = Get-Content -LiteralPath $effectiveBaseline -Raw -Encoding utf8 | ConvertFrom-Json
   $baselineItems = if ($null -eq $baselineRaw) { @() } else { @($baselineRaw) }
   $baselineDiff = Compare-HuntBaseline $sorted $baselineItems
-  ConvertTo-Json -InputObject $baselineDiff -Depth 4 | Out-File -LiteralPath (Join-Path $OutDir 'baseline-diff.json') -Encoding utf8
+  ConvertTo-Json -InputObject $baselineDiff -Depth 4 | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'baseline-diff.json' 'BaselineDiffJson') -Encoding utf8
 }
 if ($SaveBaseline) {
   $baseParent = Split-Path -Path $effectiveBaseline -Parent
-  if ($baseParent -and -not (Test-Path -LiteralPath $baseParent)) { New-Item -ItemType Directory -Force -Path $baseParent | Out-Null }
+  if ($baseParent) {
+    $baseParent = Test-SafePath $baseParent 'BaselineDir'
+    if (-not (Test-Path -LiteralPath $baseParent)) { New-Item -ItemType Directory -Force -Path $baseParent | Out-Null }
+    Assert-NotSymlink $baseParent 'BaselineDir'
+  }
+  Assert-NotSymlink $effectiveBaseline 'BaselinePath'
   ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath $effectiveBaseline -Encoding utf8
 }
 
@@ -469,12 +525,17 @@ $execSummary = [pscustomobject]@{
   Counts = [pscustomobject]@{ High = $cnt.High; Medium = $cnt.Medium; Low = $cnt.Low; Info = $cnt.Info }
   BaselineDiff = $diffSummary
 }
-ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File -LiteralPath (Join-Path $OutDir 'summary.json') -Encoding utf8
-$diffBanner = if ($baselineDiff) { "<div class='badge'>Baseline Diff: NEW $([int]$baselineDiff.NewCount) | PERSISTENT $([int]$baselineDiff.PersistentCount) | RESOLVED $([int]$baselineDiff.ResolvedCount)</div>" } else { '' }
+ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'summary.json' 'SummaryJson') -Encoding utf8
+$diffBanner = if ($baselineDiff) { "<div class=`"badge`">Baseline Diff: NEW $([int]$baselineDiff.NewCount) | PERSISTENT $([int]$baselineDiff.PersistentCount) | RESOLVED $([int]$baselineDiff.ResolvedCount)</div>" } else { '' }
 $htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$(ConvertTo-SafeHtml $_.Severity)</td><td>$(ConvertTo-SafeHtml $_.Category)</td><td>$(ConvertTo-SafeHtml $_.MitreTechnique)</td><td>$(ConvertTo-SafeHtml $_.Item)</td><td>$(ConvertTo-SafeHtml $_.Detail)</td></tr>" }) -join "`n"
 $safeRiskLevel = ConvertTo-SafeHtml $riskLevel
-$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=`"default-src 'none'; style-src 'unsafe-inline'`"><title>PhoneHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>PhoneHunt Executive Summary</h1><div class='badge'>RiskScore: $([int]$riskScore) / 100 ($safeRiskLevel) | Yuksek: $([int]$cnt.High) | Orta: $([int]$cnt.Medium) | Dusuk: $([int]$cnt.Low) | Bilgi: $([int]$cnt.Info)</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>MitreTechnique</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
-$htmlReport | Out-File -LiteralPath (Join-Path $OutDir 'summary.html') -Encoding utf8
+$safeModel = ConvertTo-SafeHtml $p['ro.product.model']
+$safeAndroid = ConvertTo-SafeHtml $p['ro.build.version.release']
+$safePatch = ConvertTo-SafeHtml $p['ro.build.version.security_patch']
+$safeGeneratedAt = ConvertTo-SafeHtml $execSummary.GeneratedAt
+$cspMeta = "<meta http-equiv=`"Content-Security-Policy`" content=`"default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';`">"
+$htmlReport = "<!doctype html><html><head><meta charset=`"utf-8`">$cspMeta<title>PhoneHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>PhoneHunt Executive Summary</h1><div class=`"badge`">Device: $safeModel (Android $safeAndroid / $safePatch) | Generated: $safeGeneratedAt</div><div class=`"badge`">RiskScore: $([int]$riskScore) / 100 ($safeRiskLevel) | Yuksek: $([int]$cnt.High) | Orta: $([int]$cnt.Medium) | Dusuk: $([int]$cnt.Low) | Bilgi: $([int]$cnt.Info)</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>MitreTechnique</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
+$htmlReport | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'summary.html' 'SummaryHtml') -Encoding utf8
 $rep = New-Object System.Collections.ArrayList
 [void]$rep.Add("TELEFON TEHDIT TARAMASI - $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
 [void]$rep.Add("Cihaz: $($p['ro.product.model'])  Android $($p['ro.build.version.release'])  yama $($p['ro.build.version.security_patch'])")
@@ -482,7 +543,7 @@ $rep = New-Object System.Collections.ArrayList
 if ($baselineDiff) { [void]$rep.Add("BaselineDiff: NEW=$($baselineDiff.NewCount) PERSISTENT=$($baselineDiff.PersistentCount) RESOLVED=$($baselineDiff.ResolvedCount)") }
 [void]$rep.Add("Not: Salt-okunur. Root olmadan uygulama ici veriler, kullanici sertifikalari ve sistem dosyalari okunamaz.")
 foreach ($sev in 'High', 'Medium', 'Low', 'Info') { $g = @($sorted | Where-Object Severity -eq $sev); if ($g) { [void]$rep.Add(""); [void]$rep.Add("== $sev ($($g.Count))"); foreach ($f in $g) { [void]$rep.Add("[$($f.Category)] $($f.Item)"); [void]$rep.Add("    $($f.Detail)") } } }
-$rep | Out-File -LiteralPath (Join-Path $OutDir 'rapor.txt') -Encoding utf8
+$rep | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'rapor.txt' 'TextReport') -Encoding utf8
 Write-Host ("Bitti. RiskScore={0}/100 ({1}) Yuksek={2} Orta={3} Dusuk={4} Bilgi={5}" -f $riskScore, $riskLevel, $cnt.High, $cnt.Medium, $cnt.Low, $cnt.Info) -ForegroundColor Green
 if ($baselineDiff) { Write-Host ("Baseline diff: NEW={0} PERSISTENT={1} RESOLVED={2}" -f $baselineDiff.NewCount, $baselineDiff.PersistentCount, $baselineDiff.ResolvedCount) }
 Write-Host "Rapor: $(Join-Path $OutDir 'rapor.txt')"

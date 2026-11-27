@@ -273,6 +273,132 @@ class ThreatHunterScriptsTest(unittest.TestCase):
         threat = (ROOT / "ThreatHunt.ps1").read_text(encoding="utf-8")
         self.assertIn("(I/ı)", threat)
 
+    def test_html_reports_enforce_strict_csp_and_escape_all_dynamic_fields(self):
+        expected_csp = (
+            "<meta http-equiv=`\"Content-Security-Policy`\" "
+            "content=`\"default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; "
+            "base-uri 'none'; form-action 'none';`\">"
+        )
+        expected_vars = {
+            "ThreatHunt.ps1": {
+                "$cspMeta",
+                "$safeGeneratedAt",
+                "$riskScore",
+                "$safeRiskLevel",
+                "$highCnt",
+                "$medCnt",
+                "$lowCnt",
+                "$infoCnt",
+                "$diffBanner",
+                "$htmlRows",
+            },
+            "PhoneHunt.ps1": {
+                "$cspMeta",
+                "$safeModel",
+                "$safeAndroid",
+                "$safePatch",
+                "$safeGeneratedAt",
+                "$riskScore",
+                "$safeRiskLevel",
+                "$cnt",
+                "$diffBanner",
+                "$htmlRows",
+            },
+        }
+        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
+            content = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn(f'$cspMeta = "{expected_csp}"', content, name)
+            self.assertIn('<head><meta charset=`"utf-8`">$cspMeta<title>', content, name)
+            self.assertNotIn("unsafe-eval", content, name)
+
+            fn_match = re.search(r"function ConvertTo-SafeHtml\([^\n]*\)\s*\{.*?\n\}", content, flags=re.S)
+            self.assertIsNotNone(fn_match, name)
+            fn_body = fn_match.group(0)
+            self.assertIn("if ($null -eq $Value) { return '' }", fn_body, name)
+            self.assertIn("[System.Net.WebUtility]::HtmlEncode", fn_body, name)
+            self.assertIn("-replace \"'\", '&#39;'", fn_body, name)
+
+            self.assertIn("$safeRiskLevel = ConvertTo-SafeHtml $riskLevel", content, name)
+            self.assertIn("$safeGeneratedAt = ConvertTo-SafeHtml $execSummary.GeneratedAt", content, name)
+
+            report_match = re.search(r'^\$htmlReport\s*=\s*".*"$', content, flags=re.M)
+            self.assertIsNotNone(report_match, name)
+            report_rhs = report_match.group(0).split("=", 1)[1]
+            found_vars = set(re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*", report_rhs))
+            self.assertEqual(found_vars, expected_vars[name], f"{name} unexpected $htmlReport vars: {found_vars}")
+
+            # Numeric badges in $htmlReport must be explicitly integer-cast
+            self.assertIn("$([int]$riskScore)", report_rhs, name)
+
+        phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        for expr in (
+            "$safeModel = ConvertTo-SafeHtml $p['ro.product.model']",
+            "$safeAndroid = ConvertTo-SafeHtml $p['ro.build.version.release']",
+            "$safePatch = ConvertTo-SafeHtml $p['ro.build.version.security_patch']",
+        ):
+            self.assertIn(expr, phone)
+
+    def test_csv_formula_injection_neutralization_covers_all_triggers(self):
+        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
+            content = (ROOT / name).read_text(encoding="utf-8")
+            fn_match = re.search(r"function Protect-CsvField\([^\n]*\)\s*\{.*?\n\}", content, flags=re.S)
+            self.assertIsNotNone(fn_match, name)
+            fn_body = fn_match.group(0)
+            self.assertIn("if ($null -eq $Value) { return '' }", fn_body, name)
+            self.assertIn(r"^[\t\r]", fn_body, name)
+            self.assertIn(r"^\s*[=+\-@\t\r]", fn_body, name)
+            self.assertIn(r"^[=+\-@\t]", fn_body, name)
+            self.assertIn("return \"'\" + $s", fn_body, name)
+
+        phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        for field_expr in (
+            "Path = (Protect-CsvField $_.Path)",
+            "Pkg = (Protect-CsvField $_.Pkg)",
+            "Installer = (Protect-CsvField $_.Installer)",
+            "Version = (Protect-CsvField $_.Version)",
+            "Origin = (Protect-CsvField $_.Origin)",
+            "FirstInstall = (Protect-CsvField $_.FirstInstall)",
+            "Dangerous = (Protect-CsvField $_.Dangerous)",
+            "Pkg = (Protect-CsvField $r.Pkg)",
+            "Path = (Protect-CsvField $path)",
+            "Sha256 = (Protect-CsvField $h)",
+        ):
+            self.assertIn(field_expr, phone, f"PhoneHunt.ps1 missing CSV protection: {field_expr}")
+
+    def test_safe_output_path_and_symlink_reparse_guards(self):
+        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
+            content = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("function Assert-NotSymlink(", content, name)
+            self.assertIn("[IO.FileAttributes]::ReparsePoint", content, name)
+            self.assertIn("symbolic links and reparse points are not allowed", content, name)
+            self.assertIn("parent directory cannot be a symbolic link or reparse point", content, name)
+            self.assertIn("^\\\\\\\\[.?]\\\\", content, name)
+            self.assertIn("function Get-SafeOutputPath(", content, name)
+            self.assertIn("[IO.Path]::IsPathRooted($safeRel)", content, name)
+            self.assertIn("StartsWith($basePrefix, [StringComparison]::OrdinalIgnoreCase)", content, name)
+            self.assertIn("[IO.Directory]::Exists($candidate)", content, name)
+            self.assertIn("Assert-NotSymlink $OutDir 'OutDir'", content, name)
+            self.assertIn("-PathType Container", content, name)
+            self.assertIn("Assert-NotSymlink $effectiveBaseline 'BaselinePath'", content, name)
+
+            # No file write under $OutDir may bypass Get-SafeOutputPath with a raw Join-Path $OutDir
+            self.assertNotRegex(
+                content,
+                r"(Out-File|Export-Csv)\s+-LiteralPath\s+\(Join-Path\s+\$OutDir",
+                f"{name} has file write under $OutDir bypassing Get-SafeOutputPath",
+            )
+
+        phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        for out_call in (
+            "Get-SafeOutputPath $OutDir \"raw\\$safeName.txt\" 'RawFile'",
+            "Get-SafeOutputPath $OutDir 'raw\\packages.csv' 'PackagesCsv'",
+            "Get-SafeOutputPath $OutDir 'raw\\thirdparty.csv' 'ThirdPartyCsv'",
+            "Get-SafeOutputPath $OutDir 'raw\\apk-sha256.csv' 'ApkSha256Csv'",
+            "Get-SafeOutputPath $OutDir 'summary.html' 'SummaryHtml'",
+            "Get-SafeOutputPath $OutDir 'rapor.txt' 'TextReport'",
+        ):
+            self.assertIn(out_call, phone, f"PhoneHunt.ps1 missing safe output call: {out_call}")
+
     def test_ci_workflow_runs_unittest_discover(self):
         ci = ROOT.parent / ".github" / "workflows" / "ci.yml"
         self.assertTrue(ci.exists(), ".github/workflows/ci.yml missing")

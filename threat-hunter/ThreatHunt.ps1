@@ -12,24 +12,69 @@ $ErrorActionPreference = 'SilentlyContinue'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 [Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::InvariantCulture
 
-function Test-SafePath([string]$PathValue, [string]$ParamName = 'Path') {
+function Assert-NotSymlink([string]$TargetPath, [string]$ParamName = 'Path') {
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) { return }
+    $resolved = if (-not [IO.Path]::IsPathRooted($TargetPath) -and $PWD -and $PWD.Provider.Name -eq 'FileSystem') { Join-Path $PWD.ProviderPath $TargetPath } else { $TargetPath }
+    $full = [IO.Path]::GetFullPath($resolved)
+    if ([IO.File]::Exists($full) -or [IO.Directory]::Exists($full)) {
+        if (([IO.File]::GetAttributes($full) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Invalid ${ParamName}: symbolic links and reparse points are not allowed ($full)."
+        }
+    }
+    $parent = Split-Path -Path $full -Parent
+    if ($parent -and [IO.Directory]::Exists($parent)) {
+        if (([IO.File]::GetAttributes($parent) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Invalid ${ParamName}: parent directory cannot be a symbolic link or reparse point ($parent)."
+        }
+    }
+}
+function Test-SafePath([string]$PathValue, [string]$ParamName = 'Path', [switch]$AllowSymlink) {
     if ([string]::IsNullOrWhiteSpace($PathValue)) { throw "Invalid ${ParamName}: path cannot be empty." }
     if ($PathValue -match '[\x00-\x1f]') { throw "Invalid ${ParamName}: control characters are not allowed." }
     if ($PathValue -match '(^|[\\/])\.\.([\\/]|$)') { throw "Invalid ${ParamName}: path traversal ('..') is not allowed." }
-    return $PathValue.Trim()
+    $trimmed = $PathValue.Trim()
+    if ($trimmed -match '^\\\\[.?]\\') { throw "Invalid ${ParamName}: Windows device paths are not allowed." }
+    if (-not $AllowSymlink) { Assert-NotSymlink $trimmed $ParamName }
+    return $trimmed
+}
+function Get-SafeOutputPath([string]$BaseDir, [string]$RelativeName, [string]$ParamName = 'OutputPath') {
+    $validatedBase = Test-SafePath $BaseDir 'OutDir'
+    $resolvedBase = if (-not [IO.Path]::IsPathRooted($validatedBase) -and $PWD -and $PWD.Provider.Name -eq 'FileSystem') { Join-Path $PWD.ProviderPath $validatedBase } else { $validatedBase }
+    $safeBase = [IO.Path]::GetFullPath($resolvedBase).TrimEnd('\', '/')
+    $basePrefix = $safeBase + [IO.Path]::DirectorySeparatorChar
+    $safeRel = Test-SafePath $RelativeName $ParamName -AllowSymlink
+    if ([IO.Path]::IsPathRooted($safeRel)) {
+        throw "Invalid ${ParamName}: output path must be relative."
+    }
+    $candidate = [IO.Path]::GetFullPath((Join-Path $basePrefix $safeRel))
+    if (-not $candidate.StartsWith($basePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Invalid ${ParamName}: resolved output path escapes base directory."
+    }
+    Assert-NotSymlink $candidate $ParamName
+    if ([IO.Directory]::Exists($candidate)) {
+        throw "Invalid ${ParamName}: expected a file path, got a directory ($candidate)."
+    }
+    return $candidate
 }
 function ConvertTo-SafeHtml([object]$Value) {
-    return [System.Net.WebUtility]::HtmlEncode(([string]$Value -replace '[\x00-\x08\x0b\x0c\x0e-\x1f]', ''))
+    if ($null -eq $Value) { return '' }
+    $clean = ([string]$Value -replace '[\x00-\x08\x0b\x0c\x0e-\x1f]', '')
+    $encoded = [System.Net.WebUtility]::HtmlEncode($clean)
+    return ($encoded -replace "'", '&#39;')
 }
 function Protect-CsvField([object]$Value) {
-    $s = ([string]$Value -replace '[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]', ' ').Trim()
-    if ($s -match '^[=+\-@\t]') { return "'" + $s }
+    if ($null -eq $Value) { return '' }
+    $raw = [string]$Value
+    $hasFormulaPrefix = ($raw -match '^[\t\r]') -or ($raw -match '^\s*[=+\-@\t\r]')
+    $s = ($raw -replace '[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]', ' ').Trim()
+    if ($hasFormulaPrefix -or $s -match '^[=+\-@\t]') { return "'" + $s }
     return $s
 }
 
 $OutDir = Test-SafePath $OutDir 'OutDir'
 if ($BaselinePath) { $BaselinePath = Test-SafePath $BaselinePath 'BaselinePath' }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+Assert-NotSymlink $OutDir 'OutDir'
 $findings = New-Object System.Collections.ArrayList
 $sigCache = @{}
 
@@ -300,20 +345,30 @@ $lowCnt = @($sorted | Where-Object Severity -eq 'Low').Count
 $infoCnt = @($sorted | Where-Object Severity -eq 'Info').Count
 $riskScore = Get-RiskScore $highCnt $medCnt $lowCnt
 $riskLevel = if ($riskScore -ge 70) { 'CRITICAL' } elseif ($riskScore -ge 40) { 'ELEVATED' } elseif ($riskScore -ge 15) { 'LOW' } else { 'CLEAN' }
-ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath (Join-Path $OutDir 'findings.json') -Encoding utf8
-$sorted | Format-Table -AutoSize -Wrap | Out-String -Width 400 | Out-File -LiteralPath (Join-Path $OutDir 'findings.txt') -Encoding utf8
+ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'findings.json' 'FindingsJson') -Encoding utf8
+$sorted | Format-Table -AutoSize -Wrap | Out-String -Width 400 | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'findings.txt' 'FindingsTxt') -Encoding utf8
 
 $effectiveBaseline = if ($BaselinePath) { $BaselinePath } else { Join-Path $OutDir 'baseline.json' }
+$effectiveBaseline = Test-SafePath $effectiveBaseline 'BaselinePath'
+if (Test-Path -LiteralPath $effectiveBaseline -PathType Container) {
+    throw "Invalid BaselinePath: expected a file path, got a directory ($effectiveBaseline)."
+}
 $baselineDiff = $null
-if (Test-Path -LiteralPath $effectiveBaseline) {
+if (Test-Path -LiteralPath $effectiveBaseline -PathType Leaf) {
+    Assert-NotSymlink $effectiveBaseline 'BaselinePath'
     $baselineRaw = Get-Content -LiteralPath $effectiveBaseline -Raw -Encoding utf8 | ConvertFrom-Json
     $baselineItems = if ($null -eq $baselineRaw) { @() } else { @($baselineRaw) }
     $baselineDiff = Compare-HuntBaseline $sorted $baselineItems
-    ConvertTo-Json -InputObject $baselineDiff -Depth 4 | Out-File -LiteralPath (Join-Path $OutDir 'baseline-diff.json') -Encoding utf8
+    ConvertTo-Json -InputObject $baselineDiff -Depth 4 | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'baseline-diff.json' 'BaselineDiffJson') -Encoding utf8
 }
 if ($SaveBaseline) {
     $baseParent = Split-Path -Path $effectiveBaseline -Parent
-    if ($baseParent -and -not (Test-Path -LiteralPath $baseParent)) { New-Item -ItemType Directory -Force -Path $baseParent | Out-Null }
+    if ($baseParent) {
+        $baseParent = Test-SafePath $baseParent 'BaselineDir'
+        if (-not (Test-Path -LiteralPath $baseParent)) { New-Item -ItemType Directory -Force -Path $baseParent | Out-Null }
+        Assert-NotSymlink $baseParent 'BaselineDir'
+    }
+    Assert-NotSymlink $effectiveBaseline 'BaselinePath'
     ConvertTo-Json -InputObject $sorted -Depth 3 | Out-File -LiteralPath $effectiveBaseline -Encoding utf8
 }
 
@@ -327,12 +382,14 @@ $execSummary = [pscustomobject]@{
     Counts = [pscustomobject]@{ High = $highCnt; Medium = $medCnt; Low = $lowCnt; Info = $infoCnt }
     BaselineDiff = $diffSummary
 }
-ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File -LiteralPath (Join-Path $OutDir 'summary.json') -Encoding utf8
-$diffBanner = if ($baselineDiff) { "<div class='badge'>Baseline Diff: NEW $([int]$baselineDiff.NewCount) | PERSISTENT $([int]$baselineDiff.PersistentCount) | RESOLVED $([int]$baselineDiff.ResolvedCount)</div>" } else { '' }
+ConvertTo-Json -InputObject $execSummary -Depth 3 | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'summary.json' 'SummaryJson') -Encoding utf8
+$diffBanner = if ($baselineDiff) { "<div class=`"badge`">Baseline Diff: NEW $([int]$baselineDiff.NewCount) | PERSISTENT $([int]$baselineDiff.PersistentCount) | RESOLVED $([int]$baselineDiff.ResolvedCount)</div>" } else { '' }
 $htmlRows = ($sorted | Select-Object -First 100 | ForEach-Object { "<tr><td>$(ConvertTo-SafeHtml $_.Severity)</td><td>$(ConvertTo-SafeHtml $_.Category)</td><td>$(ConvertTo-SafeHtml $_.MitreTechnique)</td><td>$(ConvertTo-SafeHtml $_.Item)</td><td>$(ConvertTo-SafeHtml $_.Detail)</td></tr>" }) -join "`n"
 $safeRiskLevel = ConvertTo-SafeHtml $riskLevel
-$htmlReport = "<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=`"default-src 'none'; style-src 'unsafe-inline'`"><title>ThreatHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>ThreatHunt Executive Summary</h1><div class='badge'>RiskScore: $([int]$riskScore) / 100 ($safeRiskLevel) | High: $([int]$highCnt) | Medium: $([int]$medCnt) | Low: $([int]$lowCnt) | Info: $([int]$infoCnt)</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>MitreTechnique</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
-$htmlReport | Out-File -LiteralPath (Join-Path $OutDir 'summary.html') -Encoding utf8
+$safeGeneratedAt = ConvertTo-SafeHtml $execSummary.GeneratedAt
+$cspMeta = "<meta http-equiv=`"Content-Security-Policy`" content=`"default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';`">"
+$htmlReport = "<!doctype html><html><head><meta charset=`"utf-8`">$cspMeta<title>ThreatHunt Executive Summary</title><style>body{font-family:sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px}th{background:#1e293b}.badge{display:inline-block;padding:6px 12px;border-radius:6px;background:#1e293b;font-weight:bold;margin-right:8px}</style></head><body><h1>ThreatHunt Executive Summary</h1><div class=`"badge`">Generated: $safeGeneratedAt | RiskScore: $([int]$riskScore) / 100 ($safeRiskLevel) | High: $([int]$highCnt) | Medium: $([int]$medCnt) | Low: $([int]$lowCnt) | Info: $([int]$infoCnt)</div>$diffBanner<table><thead><tr><th>Severity</th><th>Category</th><th>MitreTechnique</th><th>Item</th><th>Detail</th></tr></thead><tbody>$htmlRows</tbody></table></body></html>"
+$htmlReport | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'summary.html' 'SummaryHtml') -Encoding utf8
 Write-Host ("Done. Admin={0}  RiskScore={1}/100 ({2})  High={3} Medium={4} Low={5} Info={6}" -f $isAdmin, $riskScore, $riskLevel, $highCnt, $medCnt, $lowCnt, $infoCnt)
 if ($baselineDiff) { Write-Host ("Baseline diff: NEW={0} PERSISTENT={1} RESOLVED={2}" -f $baselineDiff.NewCount, $baselineDiff.PersistentCount, $baselineDiff.ResolvedCount) }
 Write-Host "Results: $OutDir"
