@@ -12,47 +12,76 @@ $ErrorActionPreference = 'SilentlyContinue'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 [Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::InvariantCulture
 
+function Stop-UnsafePath([string]$Message) {
+    $script:ErrorActionPreference = 'Stop'
+    $ErrorActionPreference = 'Stop'
+    throw $Message
+}
 function Assert-NotSymlink([string]$TargetPath, [string]$ParamName = 'Path') {
     if ([string]::IsNullOrWhiteSpace($TargetPath)) { return }
     $resolved = if (-not [IO.Path]::IsPathRooted($TargetPath) -and $PWD -and $PWD.Provider.Name -eq 'FileSystem') { Join-Path $PWD.ProviderPath $TargetPath } else { $TargetPath }
-    $full = [IO.Path]::GetFullPath($resolved)
+    try {
+        $full = [IO.Path]::GetFullPath($resolved)
+    } catch {
+        Stop-UnsafePath "Invalid ${ParamName}: failed to resolve path ($TargetPath)."
+    }
     if ([IO.File]::Exists($full) -or [IO.Directory]::Exists($full)) {
-        if (([IO.File]::GetAttributes($full) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "Invalid ${ParamName}: symbolic links and reparse points are not allowed ($full)."
+        $attrs = $null
+        try {
+            $attrs = [IO.File]::GetAttributes($full)
+        } catch {
+            Stop-UnsafePath "Invalid ${ParamName}: unable to inspect attributes ($full)."
+        }
+        if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Stop-UnsafePath "Invalid ${ParamName}: symbolic links and reparse points are not allowed ($full)."
         }
     }
     $parent = Split-Path -Path $full -Parent
     if ($parent -and [IO.Directory]::Exists($parent)) {
-        if (([IO.File]::GetAttributes($parent) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "Invalid ${ParamName}: parent directory cannot be a symbolic link or reparse point ($parent)."
+        $parentAttrs = $null
+        try {
+            $parentAttrs = [IO.File]::GetAttributes($parent)
+        } catch {
+            Stop-UnsafePath "Invalid ${ParamName}: unable to inspect parent directory attributes ($parent)."
+        }
+        if (($parentAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Stop-UnsafePath "Invalid ${ParamName}: parent directory cannot be a symbolic link or reparse point ($parent)."
         }
     }
 }
 function Test-SafePath([string]$PathValue, [string]$ParamName = 'Path', [switch]$AllowSymlink) {
-    if ([string]::IsNullOrWhiteSpace($PathValue)) { throw "Invalid ${ParamName}: path cannot be empty." }
-    if ($PathValue -match '[\x00-\x1f]') { throw "Invalid ${ParamName}: control characters are not allowed." }
-    if ($PathValue -match '(^|[\\/])\.\.([\\/]|$)') { throw "Invalid ${ParamName}: path traversal ('..') is not allowed." }
+    if ([string]::IsNullOrWhiteSpace($PathValue)) { Stop-UnsafePath "Invalid ${ParamName}: path cannot be empty." }
+    if ($PathValue -match '[\x00-\x1f]') { Stop-UnsafePath "Invalid ${ParamName}: control characters are not allowed." }
+    if ($PathValue -match '(^|[\\/])\.\.([\\/]|$)') { Stop-UnsafePath "Invalid ${ParamName}: path traversal ('..') is not allowed." }
     $trimmed = $PathValue.Trim()
-    if ($trimmed -match '^\\\\[.?]\\') { throw "Invalid ${ParamName}: Windows device paths are not allowed." }
+    if ($trimmed -match '^\\\\[.?]\\') { Stop-UnsafePath "Invalid ${ParamName}: Windows device paths are not allowed." }
     if (-not $AllowSymlink) { Assert-NotSymlink $trimmed $ParamName }
     return $trimmed
 }
 function Get-SafeOutputPath([string]$BaseDir, [string]$RelativeName, [string]$ParamName = 'OutputPath') {
     $validatedBase = Test-SafePath $BaseDir 'OutDir'
     $resolvedBase = if (-not [IO.Path]::IsPathRooted($validatedBase) -and $PWD -and $PWD.Provider.Name -eq 'FileSystem') { Join-Path $PWD.ProviderPath $validatedBase } else { $validatedBase }
-    $safeBase = [IO.Path]::GetFullPath($resolvedBase).TrimEnd('\', '/')
+    try {
+        $safeBase = [IO.Path]::GetFullPath($resolvedBase).TrimEnd('\', '/')
+    } catch {
+        Stop-UnsafePath "Invalid OutDir: failed to resolve base directory ($BaseDir)."
+    }
     $basePrefix = $safeBase + [IO.Path]::DirectorySeparatorChar
     $safeRel = Test-SafePath $RelativeName $ParamName -AllowSymlink
     if ([IO.Path]::IsPathRooted($safeRel)) {
-        throw "Invalid ${ParamName}: output path must be relative."
+        Stop-UnsafePath "Invalid ${ParamName}: output path must be relative."
     }
-    $candidate = [IO.Path]::GetFullPath((Join-Path $basePrefix $safeRel))
+    try {
+        $candidate = [IO.Path]::GetFullPath((Join-Path $basePrefix $safeRel))
+    } catch {
+        Stop-UnsafePath "Invalid ${ParamName}: failed to resolve output path ($RelativeName)."
+    }
     if (-not $candidate.StartsWith($basePrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Invalid ${ParamName}: resolved output path escapes base directory."
+        Stop-UnsafePath "Invalid ${ParamName}: resolved output path escapes base directory."
     }
     Assert-NotSymlink $candidate $ParamName
     if ([IO.Directory]::Exists($candidate)) {
-        throw "Invalid ${ParamName}: expected a file path, got a directory ($candidate)."
+        Stop-UnsafePath "Invalid ${ParamName}: expected a file path, got a directory ($candidate)."
     }
     return $candidate
 }
@@ -351,7 +380,7 @@ $sorted | Format-Table -AutoSize -Wrap | Out-String -Width 400 | Out-File -Liter
 $effectiveBaseline = if ($BaselinePath) { $BaselinePath } else { Join-Path $OutDir 'baseline.json' }
 $effectiveBaseline = Test-SafePath $effectiveBaseline 'BaselinePath'
 if (Test-Path -LiteralPath $effectiveBaseline -PathType Container) {
-    throw "Invalid BaselinePath: expected a file path, got a directory ($effectiveBaseline)."
+    Stop-UnsafePath "Invalid BaselinePath: expected a file path, got a directory ($effectiveBaseline)."
 }
 $baselineDiff = $null
 if (Test-Path -LiteralPath $effectiveBaseline -PathType Leaf) {

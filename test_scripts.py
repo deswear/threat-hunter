@@ -399,6 +399,29 @@ class ThreatHunterScriptsTest(unittest.TestCase):
         ):
             self.assertIn(out_call, phone, f"PhoneHunt.ps1 missing safe output call: {out_call}")
 
+    def test_path_validation_fails_closed_under_silently_continue(self):
+        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
+            content = (ROOT / name).read_text(encoding="utf-8")
+            fn_match = re.search(r"function Stop-UnsafePath\([^\n]*\)\s*\{.*?\n\}", content, flags=re.S)
+            self.assertIsNotNone(fn_match, f"{name} must define Stop-UnsafePath")
+            fn_body = fn_match.group(0)
+            self.assertIn("$script:ErrorActionPreference = 'Stop'", fn_body, name)
+            self.assertIn("$ErrorActionPreference = 'Stop'", fn_body, name)
+            self.assertIn("throw $Message", fn_body, name)
+
+            # Because $ErrorActionPreference = 'SilentlyContinue' suppresses bare throw in PowerShell,
+            # no throw statement may exist outside Stop-UnsafePath in these scripts.
+            outside_helper = content[: fn_match.start()] + content[fn_match.end() :]
+            outside_code = self._strip_ps_strings_and_comments(outside_helper)
+            self.assertNotRegex(
+                outside_code,
+                r"\bthrow\b",
+                f"{name} has bare throw outside Stop-UnsafePath that SilentlyContinue would suppress",
+            )
+            self.assertGreaterEqual(content.count("Stop-UnsafePath "), 10, name)
+            self.assertIn("failed to resolve path", content, name)
+            self.assertIn("unable to inspect attributes", content, name)
+
     def test_ci_workflow_runs_unittest_discover(self):
         ci = ROOT.parent / ".github" / "workflows" / "ci.yml"
         self.assertTrue(ci.exists(), ".github/workflows/ci.yml missing")
