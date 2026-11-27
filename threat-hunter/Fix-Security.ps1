@@ -32,23 +32,41 @@ reg export "HKLM\System\CurrentControlSet\Control\Remote Assistance" "$(Join-Pat
 # 1) SMBv1 ozelligi (WannaCry vb. tarafindan istismar edilen eski protokol)
 if ((Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol).State -eq 'Enabled') {
   if (Ask "1) Eski ve tehlikeli SMBv1 protokolu yuklu. Kaldirilsin mi? (yeniden baslatma gerekir)") {
-    Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart | Out-Null
-    Note "Enable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol"
-    Write-Host "  SMBv1 kaldirildi." -ForegroundColor Green } }
+    try {
+      Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart -ErrorAction Stop | Out-Null
+      Note "Enable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol"
+      Write-Host "  SMBv1 kaldirildi." -ForegroundColor Green
+    } catch {
+      Write-Host "  SMBv1 kaldirilamadi: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  }
+}
 
 # 2) Defender Ag Korumasi (zararli sitelere/C2 sunucularina baglantiyi engeller)
 if ((Get-MpPreference).EnableNetworkProtection -ne 1) {
   if (Ask "2) Defender Ag Korumasi kapali. Acilsin mi?") {
-    Set-MpPreference -EnableNetworkProtection Enabled
-    Note "Set-MpPreference -EnableNetworkProtection Disabled"
-    Write-Host "  Ag Korumasi acildi." -ForegroundColor Green } }
+    try {
+      Set-MpPreference -EnableNetworkProtection Enabled -ErrorAction Stop
+      Note "Set-MpPreference -EnableNetworkProtection Disabled"
+      Write-Host "  Ag Korumasi acildi." -ForegroundColor Green
+    } catch {
+      Write-Host "  Ag Korumasi acilamadi: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  }
+}
 
 # 3) Bulut koruma seviyesi
 if ((Get-MpPreference).CloudBlockLevel -lt 2) {
   if (Ask "3) Defender bulut engelleme seviyesi 'Varsayilan'. 'Yuksek' yapilsin mi? (yeni/bilinmeyen tehditlere karsi daha agresif)") {
-    Set-MpPreference -CloudBlockLevel High -CloudExtendedTimeout 50
-    Note "Set-MpPreference -CloudBlockLevel Default -CloudExtendedTimeout 0"
-    Write-Host "  Bulut koruma Yuksek." -ForegroundColor Green } }
+    try {
+      Set-MpPreference -CloudBlockLevel High -CloudExtendedTimeout 50 -ErrorAction Stop
+      Note "Set-MpPreference -CloudBlockLevel Default -CloudExtendedTimeout 0"
+      Write-Host "  Bulut koruma Yuksek." -ForegroundColor Green
+    } catch {
+      Write-Host "  Bulut koruma ayarlanamadi: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  }
+}
 
 # 4) Saldiri Yuzeyi Azaltma (ASR) kurallari - antivirusun kacirdigi saldiri tekniklerini engeller
 $asr = [ordered]@{
@@ -65,16 +83,39 @@ $asr = [ordered]@{
 }
 Write-Host "`n4) Onerilen ASR kurallari:"; $asr.Values | % { "   - $_" }
 if (Ask "Bu ASR kurallari 'Engelle' modunda acilsin mi? (Office makrosu kullaniyorsaniz nadiren mesru islemleri engelleyebilir)") {
-  foreach ($id in $asr.Keys) { Add-MpPreference -AttackSurfaceReductionRules_Ids $id -AttackSurfaceReductionRules_Actions Enabled
-    Note "Remove-MpPreference -AttackSurfaceReductionRules_Ids $id" }
-  Write-Host "  ASR kurallari acildi." -ForegroundColor Green }
+  $asrOk = 0
+  $asrFail = 0
+  foreach ($id in $asr.Keys) {
+    try {
+      Add-MpPreference -AttackSurfaceReductionRules_Ids $id -AttackSurfaceReductionRules_Actions Enabled -ErrorAction Stop
+      Note "Remove-MpPreference -AttackSurfaceReductionRules_Ids $id"
+      $asrOk++
+    } catch {
+      $asrFail++
+      Write-Host "  ASR kurali uygulanamadi ($id): $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  }
+  if ($asrOk -gt 0 -and $asrFail -eq 0) {
+    Write-Host "  ASR kurallari acildi ($asrOk/$($asr.Count))." -ForegroundColor Green
+  } elseif ($asrOk -gt 0) {
+    Write-Host "  ASR kurallari kismen acildi ($asrOk/$($asr.Count), $asrFail hata)." -ForegroundColor Yellow
+  } else {
+    Write-Host "  Hicbir ASR kurali acilamadi." -ForegroundColor Red
+  }
+}
 
 # 5) Uzaktan Yardim
 if ((Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Remote Assistance').fAllowToGetHelp -eq 1) {
   if (Ask "5) Windows Uzaktan Yardim acik (dolandiricilarin sik kullandigi bir yol). Kapatilsin mi?") {
-    Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Remote Assistance' fAllowToGetHelp 0
-    Note "reg import `"$bk\RemoteAssistance.reg`""
-    Write-Host "  Uzaktan Yardim kapatildi." -ForegroundColor Green } }
+    try {
+      Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Remote Assistance' fAllowToGetHelp 0 -ErrorAction Stop
+      Note "reg import `"$bk\RemoteAssistance.reg`""
+      Write-Host "  Uzaktan Yardim kapatildi." -ForegroundColor Green
+    } catch {
+      Write-Host "  Uzaktan Yardim kapatilamadi: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  }
+}
 
 # 6) Kaldirilmis programlardan kalan oksuz baslangic kayitlari (dosyasi yok)
 function Get-ExePath($cmd) {

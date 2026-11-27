@@ -1,5 +1,6 @@
 # Restarts devices stuck with Code 31 because the UMDF reflector (WUDFRd) failed at boot.
 # Changes no settings; equivalent to "Disable/Enable device" in Device Manager.
+#Requires -RunAsAdministrator
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 [Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::InvariantCulture
 
