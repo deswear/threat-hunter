@@ -497,3 +497,31 @@ class PenTestViewerTest(unittest.TestCase):
         self.assertIn("FileReader", self.html)
         self.assertIn('type="file"', self.html)
 
+
+class FixPenTestFindingsTest(unittest.TestCase):
+    """Fix-PenTestFindings.ps1: varsayılan kuru çalıştırma, önce yedek, geri alma."""
+
+    def setUp(self):
+        self.content = (ROOT / "Fix-PenTestFindings.ps1").read_text(encoding="utf-8")
+        self.code = ThreatHunterScriptsTest._strip_ps_strings_and_comments(self.content)
+
+    def test_dry_run_is_default(self):
+        self.assertIn("[switch]$Apply", self.content)
+        self.assertIn("Dry run only", self.content)
+
+    def test_backup_written_before_any_change(self):
+        backup = self.code.index("ConvertTo-Json -Depth 4 | Out-File")
+        first_change = min(self.code.index(x) for x in ("Remove-SmbShare", "Set-ItemProperty -LiteralPath $c.Path", "Set-SmbServerConfiguration -RequireSecuritySignature $true"))
+        self.assertLess(backup, first_change)
+
+    def test_shares_limited_to_users_path(self):
+        self.assertIn("$_.Path -eq 'C:\\Users'", self.content)
+        self.assertIn("$_.Name -in 'Users','123'", self.content)
+
+    def test_restore_supported(self):
+        self.assertIn("[string]$Restore", self.content)
+        self.assertIn("New-SmbShare", self.content)
+
+    def test_no_dynamic_execution_or_downloads(self):
+        self.assertIsNone(re.search(r"(?i)Invoke-Expression|\biex\b|Invoke-WebRequest|DownloadString", self.code))
+
