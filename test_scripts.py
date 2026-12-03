@@ -511,8 +511,9 @@ class FixPenTestFindingsTest(unittest.TestCase):
 
     def test_backup_written_before_any_change(self):
         backup = self.code.index("ConvertTo-Json -Depth 4 | Out-File")
-        first_change = min(self.code.index(x) for x in ("Remove-SmbShare", "Set-ItemProperty -LiteralPath $c.Path", "Set-SmbServerConfiguration -RequireSecuritySignature $true"))
-        self.assertLess(backup, first_change)
+        apply_loop = self.code.index("foreach ($c in $changes)")  # ana uygulama döngüsü; geri alma bölümü değil
+        for x in ("Remove-SmbShare", "Set-ItemProperty -LiteralPath $c.Path", "Set-SmbServerConfiguration -RequireSecuritySignature $true"):
+            self.assertLess(backup, self.code.index(x, apply_loop), x)
 
     def test_shares_limited_to_users_path(self):
         self.assertIn("$_.Path -eq 'C:\\Users'", self.content)
