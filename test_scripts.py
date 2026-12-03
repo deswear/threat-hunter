@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent / "threat-hunter"
-SCRIPTS = ["ThreatHunt.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1", "Restart-UmdfDevices.ps1"]
+SCRIPTS = ["ThreatHunt.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1", "Restart-UmdfDevices.ps1", "PenTest.ps1"]
 
 
 def _balanced_delimiters(text: str) -> bool:
@@ -431,3 +431,49 @@ class ThreatHunterScriptsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
+
+
+class PenTestScriptTest(unittest.TestCase):
+    """PenTest.ps1: salt-okunur öz-denetim; sömürü, değişiklik ve dış hedef taraması yok."""
+
+    def setUp(self):
+        self.content = (ROOT / "PenTest.ps1").read_text(encoding="utf-8")
+        self.code = ThreatHunterScriptsTest._strip_ps_strings_and_comments(self.content)
+
+    def test_no_exploit_or_change_commands(self):
+        forbidden = re.compile(r"(?i)\b(Set-ItemProperty|New-ItemProperty|Remove-Item|Set-Acl|Start-Process|"
+                               r"Stop-Service|Set-Service|Disable-\w+|Enable-\w+|Set-NetFirewall\w*|Invoke-Expression|iex)\b")
+        self.assertIsNone(forbidden.search(self.code))
+
+    def test_no_external_target_scanning(self):
+        self.assertIsNone(re.search(r"(?i)Test-NetConnection|Test-Connection|TcpClient|Get-NetTCPConnection\s+-RemoteAddress", self.code))
+
+    def test_dashboard_upload_https_only_and_key_not_logged(self):
+        self.assertIn("https://", self.content)
+        self.assertIn("Tls12", self.content)
+        self.assertNotIn("Write-Host $ApiKey", self.content)
+        self.assertNotIn("Write-Host $DashboardUrl", self.content)
+
+    def test_safe_output_and_csp_and_csv(self):
+        for fn in ("Test-SafePath(", "Get-SafeOutputPath(", "ConvertTo-SafeHtml(", "Protect-CsvField("):
+            self.assertIn(fn, self.content)
+        self.assertIn("Content-Security-Policy", self.content)
+        self.assertIn("Export-Csv -LiteralPath", self.content)
+
+    def test_mitre_and_baseline_and_risk(self):
+        self.assertIn("function Get-MitreTechnique($cat)", self.content)
+        self.assertIn("T1574.009", self.content)
+        self.assertIn("function Compare-HuntBaseline(", self.content)
+        self.assertIn("baseline.json", self.content)
+        self.assertIn("function Get-RiskScore(", self.content)
+
+    def test_no_locale_sensitive_case_ops(self):
+        self.assertNotRegex(self.code, r"\.To(Lower|Upper)\(")
+        self.assertIsNone(re.search(r"Ä±|Ã§|ÅŸ|Ã¼|Ã¶|ÄŸ|â€|\ufffd", self.content))
+
+    def test_no_password_values_in_output(self):
+        # Parolalar yalnızca varlık olarak raporlanır; değer yazılmaz.
+        self.assertNotIn("Key Content = $", self.content)
+        self.assertIn("(names/keys not shown)", self.content)
+        self.assertIn("(value present; not shown)", self.content)
+
