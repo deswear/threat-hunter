@@ -477,3 +477,23 @@ class PenTestScriptTest(unittest.TestCase):
         self.assertIn("(names/keys not shown)", self.content)
         self.assertIn("(value present; not shown)", self.content)
 
+
+class PenTestViewerTest(unittest.TestCase):
+    """Yerel görüntüleyici: ağ yok, innerHTML yok, sıkı CSP."""
+
+    def setUp(self):
+        self.html = (ROOT / "PenTestViewer.html").read_text(encoding="utf-8")
+
+    def test_strict_csp_no_network(self):
+        self.assertIn("default-src 'none'", self.html)
+        self.assertIn("connect-src 'none'", self.html)
+        self.assertNotRegex(self.html, r"(?i)\bfetch\(|XMLHttpRequest|WebSocket|sendBeacon")
+
+    def test_no_html_injection_sinks(self):
+        self.assertNotRegex(self.html, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(")
+        self.assertIn("textContent", self.html)
+
+    def test_reads_only_local_file(self):
+        self.assertIn("FileReader", self.html)
+        self.assertIn('type="file"', self.html)
+
