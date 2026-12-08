@@ -187,10 +187,10 @@ class ThreatHunterScriptsTest(unittest.TestCase):
             self.assertIn("ConvertTo-SafeHtml $_.Category", content, name)
             self.assertIn("ConvertTo-SafeHtml $_.Item", content, name)
             self.assertIn("ConvertTo-SafeHtml $_.Detail", content, name)
-            self.assertIn("function Protect-CsvField(", content, name)
-            self.assertIn("^[=+\\-@\\t]", content, name)
 
         phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        self.assertIn("function Protect-CsvField(", phone)
+        self.assertIn("^[=+\\-@\\t]", phone)
         self.assertGreaterEqual(phone.count("Export-Csv -LiteralPath"), 3)
         self.assertNotRegex(phone, r"Export-Csv\s+(?!-LiteralPath)")
 
@@ -339,18 +339,16 @@ class ThreatHunterScriptsTest(unittest.TestCase):
             self.assertIn(expr, phone)
 
     def test_csv_formula_injection_neutralization_covers_all_triggers(self):
-        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
-            content = (ROOT / name).read_text(encoding="utf-8")
-            fn_match = re.search(r"function Protect-CsvField\([^\n]*\)\s*\{.*?\n\}", content, flags=re.S)
-            self.assertIsNotNone(fn_match, name)
-            fn_body = fn_match.group(0)
-            self.assertIn("if ($null -eq $Value) { return '' }", fn_body, name)
-            self.assertIn(r"^[\t\r]", fn_body, name)
-            self.assertIn(r"^\s*[=+\-@\t\r]", fn_body, name)
-            self.assertIn(r"^[=+\-@\t]", fn_body, name)
-            self.assertIn("return \"'\" + $s", fn_body, name)
-
         phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        fn_match = re.search(r"function Protect-CsvField\([^\n]*\)\s*\{.*?\n\}", phone, flags=re.S)
+        self.assertIsNotNone(fn_match, "PhoneHunt.ps1")
+        fn_body = fn_match.group(0)
+        self.assertIn("if ($null -eq $Value) { return '' }", fn_body, "PhoneHunt.ps1")
+        self.assertIn(r"^[\t\r]", fn_body, "PhoneHunt.ps1")
+        self.assertIn(r"^\s*[=+\-@\t\r]", fn_body, "PhoneHunt.ps1")
+        self.assertIn(r"^[=+\-@\t]", fn_body, "PhoneHunt.ps1")
+        self.assertIn("return \"'\" + $s", fn_body, "PhoneHunt.ps1")
+
         for field_expr in (
             "Path = (Protect-CsvField $_.Path)",
             "Pkg = (Protect-CsvField $_.Pkg)",

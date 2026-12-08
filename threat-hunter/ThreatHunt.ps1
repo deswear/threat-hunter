@@ -91,14 +91,6 @@ function ConvertTo-SafeHtml([object]$Value) {
     $encoded = [System.Net.WebUtility]::HtmlEncode($clean)
     return ($encoded -replace "'", '&#39;')
 }
-function Protect-CsvField([object]$Value) {
-    if ($null -eq $Value) { return '' }
-    $raw = [string]$Value
-    $hasFormulaPrefix = ($raw -match '^[\t\r]') -or ($raw -match '^\s*[=+\-@\t\r]')
-    $s = ($raw -replace '[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]', ' ').Trim()
-    if ($hasFormulaPrefix -or $s -match '^[=+\-@\t]') { return "'" + $s }
-    return $s
-}
 
 $OutDir = Test-SafePath $OutDir 'OutDir'
 if ($BaselinePath) { $BaselinePath = Test-SafePath $BaselinePath 'BaselinePath' }
