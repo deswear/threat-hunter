@@ -19,7 +19,10 @@ param(
     [switch]$KillProcess,
     [switch]$IncludeSigned,
     [string]$AllowListPath = '',
-    [string]$Restore = ''
+    [string]$Restore = '',
+    [switch]$IncludeVirusTotal,
+    [ValidateRange(1, 20)]
+    [int]$VirusTotalMaxLookups = 4
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -391,6 +394,25 @@ function Compare-HuntBaseline($currentFindings, $baselineFindings) {
         New = @($newItems)
         Persistent = @($persistentItems)
         Resolved = @($resolvedItems)
+    }
+}
+if ($IncludeVirusTotal) {
+    Write-Host "[virustotal] Optional hash reputation lookup..."
+    $vtHunt = Join-Path $PSScriptRoot 'VirusTotalHunt.ps1'
+    if (-not (Test-Path -LiteralPath $vtHunt -PathType Leaf)) {
+        Add-Finding 'Info' 'VirusTotal' 'VirusTotalHunt.ps1' 'IncludeVirusTotal was set but VirusTotalHunt.ps1 is not beside ThreatHunt.ps1. No hashes were sent.'
+    } else {
+        $vtOut = Join-Path $OutDir 'virustotal'
+        try {
+            $vtFindings = @(& $vtHunt -OutDir $vtOut -PassThru -MaxLookups $VirusTotalMaxLookups -Findings @($findings.ToArray()))
+            foreach ($vf in $vtFindings) {
+                if ($null -ne $vf -and $vf.PSObject.Properties['Severity'] -and $vf.PSObject.Properties['Category']) {
+                    [void]$findings.Add($vf)
+                }
+            }
+        } catch {
+            Add-Finding 'Info' 'VirusTotal' 'VirusTotalHunt.ps1' 'VirusTotal lookup did not finish. No file bytes were sent and nothing was changed.'
+        }
     }
 }
 if ($IncludeScripts) {
