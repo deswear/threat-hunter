@@ -1,10 +1,11 @@
 # ThreatHunt.ps1 - Read-only heuristic threat hunting for Windows.
 # Changes NOTHING on the system. Outputs JSON + text findings.
-# Usage: powershell -ExecutionPolicy Bypass -File ThreatHunt.ps1 [-OutDir <dir>] [-BaselinePath <path>] [-SaveBaseline]
+# Usage: powershell -ExecutionPolicy Bypass -File ThreatHunt.ps1 [-OutDir <dir>] [-BaselinePath <path>] [-SaveBaseline] [-IncludeScripts]
 param(
     [string]$OutDir = (Join-Path $PSScriptRoot "scan-results"),
     [string]$BaselinePath = '',
-    [switch]$SaveBaseline
+    [switch]$SaveBaseline,
+    [switch]$IncludeScripts
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -119,6 +120,7 @@ $mitreMap = @{
     Account         = 'T1087.001'
     RootCert        = 'T1553.004'
     BrowserExt      = 'T1176'
+    ScriptHunt      = 'T1059.007'
     PSHistory       = 'T1059.001'
     EventLog        = 'T1543.003'
 }
@@ -356,6 +358,25 @@ function Compare-HuntBaseline($currentFindings, $baselineFindings) {
         New = @($newItems)
         Persistent = @($persistentItems)
         Resolved = @($resolvedItems)
+    }
+}
+if ($IncludeScripts) {
+    Write-Host "[scripts] ScriptHunt read-only JavaScript/Java scan..."
+    $scriptHunt = Join-Path $PSScriptRoot 'ScriptHunt.ps1'
+    if (-not (Test-Path -LiteralPath $scriptHunt)) {
+        Add-Finding 'Low' 'ScriptHunt' 'ScriptHunt.ps1' 'IncludeScripts was set but ScriptHunt.ps1 is not beside ThreatHunt.ps1. Nothing was executed or changed.'
+    } else {
+        $scriptOut = Join-Path $OutDir 'script-hunt'
+        try {
+            $scriptFindings = @(& $scriptHunt -OutDir $scriptOut -PassThru)
+            foreach ($sf in $scriptFindings) {
+                if ($null -ne $sf -and $sf.PSObject.Properties['Severity'] -and $sf.PSObject.Properties['Category']) {
+                    [void]$findings.Add($sf)
+                }
+            }
+        } catch {
+            Add-Finding 'Low' 'ScriptHunt' 'ScriptHunt.ps1' 'ScriptHunt did not finish. This scan does not change the system. See the script-hunt output folder if it was created.'
+        }
     }
 }
 $order = @{High=0;Medium=1;Low=2;Info=3}
