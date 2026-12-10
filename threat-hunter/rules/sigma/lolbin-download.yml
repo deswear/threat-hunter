@@ -1,0 +1,15 @@
+title: LOLBin download pattern
+id: 9c1e7b30-88aa-4d2f-b6c1-112233445566
+status: test
+level: high
+description: Process command line uses certutil urlcache to download a file.
+mitre: T1105
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_certutil:
+    CommandLine|contains: certutil
+  selection_url:
+    CommandLine|contains: '-urlcache'
+  condition: selection_certutil and selection_url

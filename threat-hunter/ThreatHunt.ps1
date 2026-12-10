@@ -6,6 +6,8 @@ param(
     [string]$BaselinePath = '',
     [switch]$SaveBaseline,
     [switch]$IncludeScripts,
+    [switch]$IncludeRules,
+    [string]$RulesPath = '',
     [switch]$Remediate,
     [bool]$Confirm = $true,
     [switch]$Force,
@@ -385,6 +387,27 @@ if ($IncludeScripts) {
             }
         } catch {
             Add-Finding 'Low' 'ScriptHunt' 'ScriptHunt.ps1' 'ScriptHunt did not finish. This scan does not change the system. See the script-hunt output folder if it was created.'
+        }
+    }
+}
+if ($IncludeRules) {
+    Write-Host "[rules] Sigma and YARA read-only rule scan..."
+    $ruleHunt = Join-Path $PSScriptRoot 'RuleHunt.ps1'
+    if (-not (Test-Path -LiteralPath $ruleHunt -PathType Leaf)) {
+        Add-Finding 'Info' 'RuleHunt' 'RuleHunt.ps1' 'IncludeRules was set but RuleHunt.ps1 is not beside ThreatHunt.ps1. Nothing was executed or changed.'
+    } else {
+        $ruleOut = Join-Path $OutDir 'rule-hunt'
+        try {
+            $ruleArgs = @{ OutDir = $ruleOut; PassThru = $true }
+            if ($RulesPath) { $ruleArgs['RulesPath'] = $RulesPath }
+            $ruleFindings = @(& $ruleHunt @ruleArgs)
+            foreach ($rf in $ruleFindings) {
+                if ($null -ne $rf -and $rf.PSObject.Properties['Severity'] -and $rf.PSObject.Properties['Category']) {
+                    [void]$findings.Add($rf)
+                }
+            }
+        } catch {
+            Add-Finding 'Info' 'RuleHunt' 'RuleHunt.ps1' 'RuleHunt did not finish. This scan does not change the system. See the rule-hunt output folder if it was created.'
         }
     }
 }
