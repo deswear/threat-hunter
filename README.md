@@ -109,4 +109,17 @@ Known limits: no memory/rootkit analysis, no root access on the phone, no Wi-Fi/
 intrusion detection beyond what the phone exposes without root. ScriptHunt is a
 heuristic file and persistence check, not an antivirus engine.
 
+## Retrospective event logs
+
+Opt in with `-IncludeEvents`. The default hunt does not query this extra window and does not change the system. `EventHunt.ps1` reads Security, System, `Microsoft-Windows-Sysmon/Operational`, `Microsoft-Windows-PowerShell/Operational`, and `Windows PowerShell` for the last `-EventLookbackHours` (default 24, allowed range 1-2160).
+
+It flags encoded PowerShell, common download LOLBins, Sysmon remote threads, process access to `lsass.exe`, new local users, services created from user-writable paths, and a burst of failed logons (4625). Findings use category `EventHunt`, so a later `-Remediate` leaves them as manual review.
+
+If Sysmon is not installed, that log is skipped and the report records an Info note. The other logs are still queried. A log that this session cannot read is also a skip note, not a failed hunt.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File threat-hunter\ThreatHunt.ps1 -IncludeEvents -EventLookbackHours 48
+powershell -ExecutionPolicy Bypass -File threat-hunter\EventHunt.ps1 -OutDir .\scan-results -EventLookbackHours 12
+```
+
 The adb binary is not stored here (downloaded from Google platform-tools, signature checked).

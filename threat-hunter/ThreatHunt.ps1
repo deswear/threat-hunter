@@ -5,6 +5,9 @@ param(
     [string]$OutDir = (Join-Path $PSScriptRoot "scan-results"),
     [string]$BaselinePath = '',
     [switch]$SaveBaseline,
+    [switch]$IncludeEvents,
+    [ValidateRange(1, 2160)]
+    [int]$EventLookbackHours = 24,
     [switch]$IncludeScripts,
     [switch]$IncludeRules,
     [string]$RulesPath = '',
@@ -329,6 +332,25 @@ if (Test-Path -LiteralPath $hist) { Select-String -LiteralPath $hist -Pattern $s
 Get-WinEvent -FilterHashtable @{LogName='System'; Id=7045; StartTime=(Get-Date).AddDays(-30)} -MaxEvents 30 | ForEach-Object { Add-Finding 'Low' 'EventLog' 'New service installed' "$($_.TimeCreated) $($_.Properties[0].Value) -> $($_.Properties[1].Value)" }
 $fail = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625; StartTime=(Get-Date).AddDays(-7)} -MaxEvents 500).Count
 if ($fail -gt 20) { Add-Finding 'Medium' 'EventLog' 'Failed logons (7d)' "$fail" }
+if ($IncludeEvents) {
+    Write-Host "[events] Retrospective event-log scan..."
+    $eventHunt = Join-Path $PSScriptRoot 'EventHunt.ps1'
+    if (-not (Test-Path -LiteralPath $eventHunt -PathType Leaf)) {
+        Add-Finding 'Info' 'EventHunt' 'EventHunt.ps1' 'IncludeEvents was set but EventHunt.ps1 is not beside ThreatHunt.ps1. Nothing was queried or changed.'
+    } else {
+        $eventOut = Join-Path $OutDir 'event-hunt'
+        try {
+            $eventFindings = @(& $eventHunt -OutDir $eventOut -EventLookbackHours $EventLookbackHours -PassThru)
+            foreach ($ef in $eventFindings) {
+                if ($null -ne $ef -and $ef.PSObject.Properties['Severity'] -and $ef.PSObject.Properties['Category']) {
+                    [void]$findings.Add($ef)
+                }
+            }
+        } catch {
+            Add-Finding 'Info' 'EventHunt' 'EventHunt.ps1' 'Event log scan did not finish. This scan does not change the system. See the event-hunt output folder if it was created.'
+        }
+    }
+}
 
 function Get-RiskScore($highCount, $medCount, $lowCount) {
     $rawScore = ([int]$highCount * 25) + ([int]$medCount * 8) + ([int]$lowCount * 2)
