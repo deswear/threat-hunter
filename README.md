@@ -34,6 +34,18 @@ powershell -ExecutionPolicy Bypass -File threat-hunter\ScriptHunt.ps1 -OutDir .\
 
 ScriptHunt writes `findings.json`, `findings.txt`, `summary.json`, and `summary.html`. Each finding has a severity (`High`, `Medium`, `Low`, or `Info`). Usernames in paths are redacted. The scan is report-only unless you pass `-Remediate`.
 
+## Detection rules (Sigma and YARA)
+
+Opt in with `-IncludeRules`. The default hunt does not load rules and does not change the system. `RuleHunt.ps1` reads Sigma YAML and YARA rules from `-RulesPath`, or from `threat-hunter/rules` when that path is omitted. Sigma matches are category `Sigma`. YARA matches are category `Yara`. Both stay report-only if you later pass `-Remediate` (they are not quarantine actions).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File threat-hunter\ThreatHunt.ps1 -IncludeRules
+powershell -ExecutionPolicy Bypass -File threat-hunter\ThreatHunt.ps1 -IncludeRules -RulesPath .\threat-hunter\rules
+powershell -ExecutionPolicy Bypass -File threat-hunter\RuleHunt.ps1 -RulesPath .\threat-hunter\rules -OutDir .\scan-results
+```
+
+Sigma support covers selections with `contains`, `startswith`, `endswith`, `re`, and equality, conditions with `and` / `or` / `not` / parentheses, and `all of` / `1 of`. Rules are applied to process and service command lines collected on the host. YARA rules run only through a `yara` or `yara64` binary, and only under user Downloads, Desktop, Startup, and a user Temp directory. If that binary is not on PATH, the YARA step is skipped and the report records an Info note. Sigma rules still run, and the hunt still finishes.
+
 ## Remediation
 
 **WARNING: `-Remediate` can change this PC.** Leave it off and the hunt only writes a report. With `-Remediate` and no other switch, the run is a dry run: it lists the planned actions and writes `remediation-manifest.json`, and it does not change the system. Nothing is ever deleted.

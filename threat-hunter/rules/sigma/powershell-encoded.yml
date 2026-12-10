@@ -1,0 +1,16 @@
+title: Encoded PowerShell command line
+id: 4f0a6c2e-7b21-4d5a-9e11-0b1c2d3e4f50
+status: test
+level: high
+description: Process command line contains an encoded PowerShell marker.
+mitre: T1059.001
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    CommandLine|contains:
+      - '-encodedcommand'
+      - '-enc '
+      - 'frombase64string'
+  condition: selection
