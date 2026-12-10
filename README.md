@@ -98,3 +98,14 @@ intrusion detection beyond what the phone exposes without root. ScriptHunt is a
 heuristic file and persistence check, not an antivirus engine.
 
 The adb binary is not stored here (downloaded from Google platform-tools, signature checked).
+
+## VirusTotal hash lookup
+
+Opt in with `-IncludeVirusTotal`. The default hunt does not contact VirusTotal. The API key is read only from the `VT_API_KEY` environment variable. If that variable is unset, the step is skipped and the report gets a short Info note. The key is never printed, logged, or written into a report. Do not put the key on the command line.
+
+Only SHA-256 hashes are sent, with HTTP GET, to the VirusTotal v3 file endpoint. File bytes are not uploaded. Lookups are spaced at least 15 seconds apart. The default cap is 4 lookups, and `-VirusTotalMaxLookups` cannot rise above 20. Findings use category `VirusTotal`, so `-Remediate` leaves them as manual review.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File threat-hunter\ThreatHunt.ps1 -IncludeVirusTotal
+powershell -ExecutionPolicy Bypass -File threat-hunter\VirusTotalHunt.ps1 -OutDir .\scan-results -Hashes <sha256>
+```
