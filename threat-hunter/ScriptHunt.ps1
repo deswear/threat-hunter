@@ -1,10 +1,20 @@
-# ScriptHunt.ps1 - Read-only JavaScript and Java malware hunt for Windows.
-# Changes NOTHING on the system. Never executes, deletes, or quarantines a sample.
+# ScriptHunt.ps1 - JavaScript and Java malware hunt for Windows.
+# Default is read-only: it never executes a sample and it does not change the system.
+# -Remediate delegates to Remediate.ps1. That step is a dry run unless -Confirm:$false or -Force.
 # No network calls (hashes stay on this machine). Outputs JSON + text findings.
-# Usage: powershell -ExecutionPolicy Bypass -File ScriptHunt.ps1 [-OutDir <dir>] [-PassThru]
+# Usage: powershell -ExecutionPolicy Bypass -File ScriptHunt.ps1 [-OutDir <dir>] [-PassThru] [-Remediate] [-Confirm:$false] [-Force]
 param(
     [string]$OutDir = (Join-Path $PSScriptRoot "script-scan-results"),
-    [switch]$PassThru
+    [switch]$PassThru,
+    [switch]$Remediate,
+    [bool]$Confirm = $true,
+    [switch]$Force,
+    [ValidateSet('Critical', 'High', 'Medium', 'Low', 'Info')]
+    [string]$MinSeverity = 'High',
+    [switch]$KillProcess,
+    [switch]$IncludeSigned,
+    [string]$AllowListPath = '',
+    [string]$Restore = ''
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -1132,4 +1142,21 @@ $htmlReport = "<!doctype html><html><head><meta charset=`"utf-8`">$cspMeta<title
 $htmlReport | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'summary.html' 'SummaryHtml') -Encoding utf8
 Write-Host ("Done. Admin={0}  RiskScore={1}/100 ({2})  High={3} Medium={4} Low={5} Info={6}" -f $isAdmin, $riskScore, $riskLevel, $highCnt, $medCnt, $lowCnt, $infoCnt)
 Write-Host ("Results: " + (Redact-Text $script:OutFull))
+if ($Remediate -or $Restore) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $remediator = Join-Path $PSScriptRoot 'Remediate.ps1'
+        if (-not (Test-Path -LiteralPath $remediator -PathType Leaf)) {
+            Write-Host 'Remediate.ps1 was not found. No changes were made.'
+        } else {
+            $findingsFile = Get-SafeOutputPath $OutDir 'findings.json' 'FindingsJson'
+            & $remediator -FindingsPath $findingsFile -OutDir $OutDir -MinSeverity $MinSeverity -Confirm:$Confirm -Remediate:$Remediate -Force:$Force -KillProcess:$KillProcess -IncludeSigned:$IncludeSigned -AllowListPath $AllowListPath -Restore $Restore | Out-Null
+        }
+    } catch {
+        Write-Host 'Remediation did not finish. Scan reports were left in place.'
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
 if ($PassThru) { ,$sorted }

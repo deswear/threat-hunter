@@ -1,11 +1,12 @@
 # threat-hunter
 
-Read-only security scanners for this Windows PC and a connected Android phone.
+Security scanners for this Windows PC and a connected Android phone. Scans are read-only unless you pass `-Remediate`.
 
 | Script | Mode | What it checks |
 | --- | --- | --- |
-| `threat-hunter/ThreatHunt.ps1` | Read-only | Autoruns, services, WMI, processes, network, recent files, Defender posture. Optional `-IncludeScripts` runs ScriptHunt and merges those findings. |
-| `threat-hunter/ScriptHunt.ps1` | Read-only | JavaScript, VBScript, HTA, Java (jar/class), Node, and browser-extension indicators. Heuristics and SHA-256 only. Never executes, deletes, quarantines, or uploads a hash. |
+| `threat-hunter/ThreatHunt.ps1` | Read-only unless `-Remediate` | Autoruns, services, WMI, processes, network, recent files, Defender posture. Optional `-IncludeScripts` runs ScriptHunt and merges those findings. |
+| `threat-hunter/ScriptHunt.ps1` | Read-only unless `-Remediate` | JavaScript, VBScript, HTA, Java (jar/class), Node, and browser-extension indicators. Heuristics and SHA-256 only. The scan never executes a sample and makes no network calls. |
+| `threat-hunter/Remediate.ps1` | Opt-in, dry run unless you apply | Quarantine, persistence removal, and optional process stop for High or Critical findings. |
 | `threat-hunter/Hardening.ps1` | Read-only | PC security settings check |
 | `threat-hunter/Fix-Security.ps1` | Changes after confirmation | Interactive hardening with backups and undo notes |
 | `threat-hunter/PhoneHunt.ps1` | Read-only | Android scan over adb |
@@ -31,7 +32,57 @@ Or run the script scan on its own:
 powershell -ExecutionPolicy Bypass -File threat-hunter\ScriptHunt.ps1 -OutDir .\script-scan-results
 ```
 
-ScriptHunt writes `findings.json`, `findings.txt`, `summary.json`, and `summary.html`. Each finding has a severity (`High`, `Medium`, `Low`, or `Info`). Usernames in paths are redacted. The scan is report-only.
+ScriptHunt writes `findings.json`, `findings.txt`, `summary.json`, and `summary.html`. Each finding has a severity (`High`, `Medium`, `Low`, or `Info`). Usernames in paths are redacted. The scan is report-only unless you pass `-Remediate`.
+
+## Remediation
+
+**WARNING: `-Remediate` can change this PC.** Leave it off and the hunt only writes a report. With `-Remediate` and no other switch, the run is a dry run: it lists the planned actions and writes `remediation-manifest.json`, and it does not change the system. Nothing is ever deleted.
+
+Apply only when you mean to:
+
+- `-Confirm:$false` applies eligible actions and asks before each one. A non-interactive session cannot answer, so use `-Force` for an unattended apply.
+- `-Force` applies every eligible action with no prompts.
+- Only `High` and `Critical` findings are eligible. `-MinSeverity Medium` (or `Low` or `Info`) widens that.
+- Files are moved to `%ProgramData%\ThreatHunter\Quarantine\<timestamp>\`, renamed with a `.quarantined` suffix, and on Windows the folder is limited to Administrators and SYSTEM. The manifest stores the SHA-256, original path, and ACL.
+- A Run key value is exported to a `.reg` file, then the value is removed.
+- A scheduled task is exported to XML, then disabled. It is not unregistered.
+- A startup shortcut is quarantined.
+- A WMI consumer and its bindings are exported, then removed.
+- A process is stopped only when you also pass `-KillProcess`, and only after that stop is written to `remediation.log`.
+- Browser extensions are report-only. The manifest includes removal instructions. Browser profiles are not edited.
+- `allowlist.json` lists SHA-256 hashes and absolute paths that are never touched. Paths may end with `\` to cover a directory, or use `*` and `?`.
+- Anything under `C:\Windows`, `C:\Program Files`, or `C:\Program Files (x86)` is refused. A signed Microsoft binary, and any file with a valid Authenticode signature from a trusted publisher, is refused unless you pass `-IncludeSigned`.
+- Quarantine, scheduled tasks, WMI, and HKLM Run keys need an elevated PowerShell. Without it those actions are skipped and HKCU Run keys can still be disabled. The hunt does not fail.
+
+Undo a manifest that was actually applied:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File threat-hunter\Remediate.ps1 -Restore .\scan-results\remediation-manifest.json
+powershell -ExecutionPolicy Bypass -File threat-hunter\Remediate.ps1 -Restore .\scan-results\remediation-manifest.json -Force
+```
+
+The first command lists what would be restored. `-Force` puts quarantined files back, imports the `.reg` backup, re-enables the task, and recreates an exported WMI consumer. Stopping a process cannot be undone.
+
+Dry run from a hunt (no changes):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File threat-hunter\ThreatHunt.ps1 -Remediate
+powershell -ExecutionPolicy Bypass -File threat-hunter\ScriptHunt.ps1 -Remediate -OutDir .\script-scan-results
+```
+
+Ask before each High or Critical action:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File threat-hunter\ThreatHunt.ps1 -Remediate -Confirm:$false
+```
+
+Apply without prompts, including Medium findings, and allow an explicit process stop:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File threat-hunter\Remediate.ps1 -FindingsPath .\scan-results\findings.json -Remediate -Force -MinSeverity Medium -KillProcess -AllowListPath .\threat-hunter\allowlist.json
+```
+
+Keep the manifest on the machine. It contains local paths so the restore can put files back. Do not publish it.
 
 ScriptHunt covers:
 

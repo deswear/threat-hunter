@@ -7,3 +7,4 @@ threat-hunter/script-scan-results/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+testResults.xml
