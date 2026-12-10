@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent / "threat-hunter"
-SCRIPTS = ["ThreatHunt.ps1", "ScriptHunt.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1", "Restart-UmdfDevices.ps1"]
+SCRIPTS = ["ThreatHunt.ps1", "ScriptHunt.ps1", "Remediate.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1", "Restart-UmdfDevices.ps1"]
 
 
 def _balanced_delimiters(text: str) -> bool:
@@ -58,7 +58,7 @@ class ThreatHunterScriptsTest(unittest.TestCase):
             self.assertTrue(_balanced_delimiters(content), f"{name} parantez/süslü parantez dengesiz")
 
     def test_invariant_culture_for_turkish_locale_safety(self):
-        for name in ("ThreatHunt.ps1", "ScriptHunt.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1"):
+        for name in ("ThreatHunt.ps1", "ScriptHunt.ps1", "Remediate.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1"):
             content = (ROOT / name).read_text(encoding="utf-8")
             self.assertIn("InvariantCulture", content, f"{name} InvariantCulture içermeli")
 
@@ -570,6 +570,80 @@ class ThreatHunterScriptsTest(unittest.TestCase):
         self.assertNotIn("example", redacted)
         self.assertIn("\\Users\\<user>\\", redacted)
         self.assertIn("\\Users\\Public\\", redacted)
+
+    def test_remediate_is_opt_in_and_non_destructive(self):
+        content = (ROOT / "Remediate.ps1").read_text(encoding="utf-8")
+        code = self._strip_ps_strings_and_comments(content)
+        raw = content.replace("Remove-ItemProperty", "")
+        scrubbed = code.replace("Remove-ItemProperty", "")
+        self.assertNotIn("Remove-Item", raw)
+        self.assertNotIn("Remove-Item", scrubbed)
+        for banned in (
+            "Unregister-ScheduledTask",
+            "Invoke-WebRequest",
+            "Invoke-RestMethod",
+            "Start-BitsTransfer",
+            "WebClient",
+            "HttpClient",
+            "Invoke-Expression",
+            "Clear-Content",
+        ):
+            self.assertNotIn(banned, code, banned)
+        self.assertIn("ProgramData", content)
+        self.assertIn("ThreatHunter\\Quarantine", content)
+        self.assertIn(".quarantined", content)
+        self.assertIn("[switch]$Remediate", content)
+        self.assertIn("[bool]$Confirm = $true", content)
+        self.assertIn("[switch]$Force", content)
+        self.assertIn("[string]$MinSeverity = 'High'", content)
+        self.assertIn("[switch]$KillProcess", content)
+        self.assertIn("[switch]$IncludeSigned", content)
+        self.assertIn("[string]$Restore = ''", content)
+        self.assertIn("allowlist.json", content)
+        self.assertIn("D:P(A;;FA;;;SY)(A;;FA;;;BA)", content)
+        self.assertIn("Browser extensions are report-only", content)
+        self.assertIn("function Stop-LoggedProcess(", content)
+        run_body = _ps_function_body(content, "Disable-RunKeyValue")
+        task_body = _ps_function_body(content, "Disable-TaskAfterExport")
+        wmi_body = _ps_function_body(content, "Remove-WmiAfterExport")
+        kill_body = _ps_function_body(content, "Stop-LoggedProcess")
+        self.assertLess(run_body.find("Write-TextFile"), run_body.find("Remove-ItemProperty"))
+        self.assertLess(task_body.find("Export-ScheduledTask"), task_body.find("Disable-ScheduledTask"))
+        self.assertLess(task_body.find("Write-TextFile"), task_body.find("Disable-ScheduledTask"))
+        self.assertLess(wmi_body.find("Write-TextFile"), wmi_body.find("Remove-CimInstance"))
+        self.assertLess(kill_body.find("Add-LogLine"), kill_body.find("Stop-Process"))
+        for name in ("ThreatHunt.ps1", "ScriptHunt.ps1"):
+            hunt = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("[switch]$Remediate", hunt, name)
+            self.assertIn("if ($Remediate -or $Restore)", hunt, name)
+            self.assertIn("Remediate.ps1", hunt, name)
+            self.assertIn("-Confirm:$Confirm", hunt, name)
+        readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn("WARNING", readme)
+        self.assertIn("-Remediate", readme)
+        self.assertIn("-Confirm:$false", readme)
+        self.assertIn("-Force", readme)
+        self.assertIn("-KillProcess", readme)
+        self.assertIn("-Restore", readme)
+        ci = (ROOT.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("Invoke-Pester", ci)
+
+
+def _ps_function_body(content: str, name: str) -> str:
+    match = re.search(rf"(?m)^function {re.escape(name)}\b[^\n]*\{{", content)
+    if not match:
+        raise AssertionError(f"missing function {name}")
+    depth = 1
+    i = match.end()
+    while i < len(content) and depth:
+        if content[i] == "{":
+            depth += 1
+        elif content[i] == "}":
+            depth -= 1
+        i += 1
+    if depth:
+        raise AssertionError(f"unbalanced function {name}")
+    return content[match.start():i]
 
 
 def _ps_string_assign(content: str, name: str) -> str:
