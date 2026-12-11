@@ -1,10 +1,12 @@
 """PowerShell betiklerinin statik sözdizimi, kodlama ve güvenlik kuralları doğrulaması."""
+import math
 import re
 import unittest
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent / "threat-hunter"
-SCRIPTS = ["ThreatHunt.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1", "Restart-UmdfDevices.ps1", "PenTest.ps1"]
+SCRIPTS = ["ThreatHunt.ps1", "ScriptHunt.ps1", "Remediate.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1", "Restart-UmdfDevices.ps1", "PenTest.ps1"]
 
 
 def _balanced_delimiters(text: str) -> bool:
@@ -56,7 +58,7 @@ class ThreatHunterScriptsTest(unittest.TestCase):
             self.assertTrue(_balanced_delimiters(content), f"{name} parantez/süslü parantez dengesiz")
 
     def test_invariant_culture_for_turkish_locale_safety(self):
-        for name in ("ThreatHunt.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1"):
+        for name in ("ThreatHunt.ps1", "ScriptHunt.ps1", "Remediate.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1"):
             content = (ROOT / name).read_text(encoding="utf-8")
             self.assertIn("InvariantCulture", content, f"{name} InvariantCulture içermeli")
 
@@ -187,10 +189,10 @@ class ThreatHunterScriptsTest(unittest.TestCase):
             self.assertIn("ConvertTo-SafeHtml $_.Category", content, name)
             self.assertIn("ConvertTo-SafeHtml $_.Item", content, name)
             self.assertIn("ConvertTo-SafeHtml $_.Detail", content, name)
-            self.assertIn("function Protect-CsvField(", content, name)
-            self.assertIn("^[=+\\-@\\t]", content, name)
 
         phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        self.assertIn("function Protect-CsvField(", phone)
+        self.assertIn("^[=+\\-@\\t]", phone)
         self.assertGreaterEqual(phone.count("Export-Csv -LiteralPath"), 3)
         self.assertNotRegex(phone, r"Export-Csv\s+(?!-LiteralPath)")
 
@@ -339,18 +341,16 @@ class ThreatHunterScriptsTest(unittest.TestCase):
             self.assertIn(expr, phone)
 
     def test_csv_formula_injection_neutralization_covers_all_triggers(self):
-        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
-            content = (ROOT / name).read_text(encoding="utf-8")
-            fn_match = re.search(r"function Protect-CsvField\([^\n]*\)\s*\{.*?\n\}", content, flags=re.S)
-            self.assertIsNotNone(fn_match, name)
-            fn_body = fn_match.group(0)
-            self.assertIn("if ($null -eq $Value) { return '' }", fn_body, name)
-            self.assertIn(r"^[\t\r]", fn_body, name)
-            self.assertIn(r"^\s*[=+\-@\t\r]", fn_body, name)
-            self.assertIn(r"^[=+\-@\t]", fn_body, name)
-            self.assertIn("return \"'\" + $s", fn_body, name)
-
         phone = (ROOT / "PhoneHunt.ps1").read_text(encoding="utf-8")
+        fn_match = re.search(r"function Protect-CsvField\([^\n]*\)\s*\{.*?\n\}", phone, flags=re.S)
+        self.assertIsNotNone(fn_match, "PhoneHunt.ps1")
+        fn_body = fn_match.group(0)
+        self.assertIn("if ($null -eq $Value) { return '' }", fn_body, "PhoneHunt.ps1")
+        self.assertIn(r"^[\t\r]", fn_body, "PhoneHunt.ps1")
+        self.assertIn(r"^\s*[=+\-@\t\r]", fn_body, "PhoneHunt.ps1")
+        self.assertIn(r"^[=+\-@\t]", fn_body, "PhoneHunt.ps1")
+        self.assertIn("return \"'\" + $s", fn_body, "PhoneHunt.ps1")
+
         for field_expr in (
             "Path = (Protect-CsvField $_.Path)",
             "Pkg = (Protect-CsvField $_.Pkg)",
@@ -400,7 +400,7 @@ class ThreatHunterScriptsTest(unittest.TestCase):
             self.assertIn(out_call, phone, f"PhoneHunt.ps1 missing safe output call: {out_call}")
 
     def test_path_validation_fails_closed_under_silently_continue(self):
-        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1"):
+        for name in ("ThreatHunt.ps1", "PhoneHunt.ps1", "ScriptHunt.ps1"):
             content = (ROOT / name).read_text(encoding="utf-8")
             fn_match = re.search(r"function Stop-UnsafePath\([^\n]*\)\s*\{.*?\n\}", content, flags=re.S)
             self.assertIsNotNone(fn_match, f"{name} must define Stop-UnsafePath")
@@ -428,9 +428,334 @@ class ThreatHunterScriptsTest(unittest.TestCase):
         ci_text = ci.read_text(encoding="utf-8")
         self.assertIn("unittest discover", ci_text)
 
+    def test_scripthunt_optional_step_of_threathunt(self):
+        threat = (ROOT / "ThreatHunt.ps1").read_text(encoding="utf-8")
+        self.assertIn("[switch]$IncludeScripts", threat)
+        self.assertIn("ScriptHunt.ps1", threat)
+        self.assertIn("-OutDir $scriptOut -PassThru", threat)
+        self.assertIn("script-hunt", threat)
+        readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn("ScriptHunt.ps1", readme)
+        self.assertIn("-IncludeScripts", readme)
+        self.assertIn("## Quick start", readme)
+        self.assertIn("findings.json", readme)
 
-if __name__ == "__main__":
-    unittest.main(verbosity=1)
+    def test_scripthunt_is_read_only_and_offline(self):
+        content = (ROOT / "ScriptHunt.ps1").read_text(encoding="utf-8")
+        code = self._strip_ps_strings_and_comments(content)
+        for banned in (
+            "Remove-Item",
+            "Clear-Content",
+            "Set-Content",
+            "Stop-Process",
+            "Start-Process",
+            "Invoke-WebRequest",
+            "Invoke-RestMethod",
+            "Invoke-Expression",
+            "ExtractToFile",
+            "ExtractToDirectory",
+            "ZipArchiveMode",
+        ):
+            self.assertNotIn(banned, code, banned)
+        self.assertNotRegex(code, r"\.Run\b")
+        self.assertNotRegex(code, r"\.Exec\b")
+        self.assertIn("ZipFile]::OpenRead", content)
+        self.assertIn("-Algorithm SHA256", content)
+        self.assertIn("$MaxContentBytes = 5MB", content)
+        self.assertIn("<user>", content)
+        self.assertIn("<hesap-", content)
+        self.assertIn("defaultuser0", content)
+        self.assertNotIn("ExtractToFile", content)
+        self.assertNotIn("ExtractToDirectory", content)
+
+    def test_scripthunt_heuristics_flag_fixtures_and_ignore_minified_library(self):
+        """Synthetic fixtures only. These strings are not malware and are never executed."""
+        content = (ROOT / "ScriptHunt.ps1").read_text(encoding="utf-8")
+        cfg = _script_hunt_config(content)
+        for name, pattern in cfg["regexes"].items():
+            re.compile(pattern)
+
+        self.assertIn("function Get-ContentHeuristics([string]$Text)", content)
+        self.assertIn("if ($evalMatches.Count -ge $EvalChainMinCount)", content)
+        self.assertIn("if ($lineText.Length -ge $LongLineMinChars)", content)
+        self.assertIn("if ($lineEval.Count -ge $LongLineMinEvalCalls)", content)
+        self.assertIn("if ($Text.Length -ge $EntropyMinChars)", content)
+        self.assertIn("if ($entropy -ge $EntropyRaw)", content)
+        self.assertIn(
+            "elseif (($entropy -ge $EntropyWithMarkers) -and ($evalMatches.Count -ge 1))",
+            content,
+        )
+        self.assertIn("if ($Text -match $RxWScriptShell)", content)
+        self.assertIn("if (($Text -match $RxFetchClient) -and ($Text -match $RxExecSink))", content)
+        self.assertIn("function Test-JavaUserWritableJar([string]$Command)", content)
+        self.assertIn("if ($Command -notmatch $RxJavaExe)", content)
+        self.assertIn("if ($Command -notmatch $RxJarSwitch)", content)
+        self.assertIn("if ($Command -notmatch $RxUserWritable)", content)
+        self.assertGreaterEqual(content.count("Get-ContentHeuristics"), 2)
+        self.assertIn("if ($ent -ge $ConfigBlobEntropy)", content)
+
+        eval_chain = "\n".join(
+            [
+                'var a = eval("1+1");',
+                'var b = atob("YQ==");',
+                'var c = unescape("%41");',
+                "var d = String.fromCharCode(65);",
+                'var e = new Function("return 2");',
+            ]
+        )
+        self.assertIn("obfuscation-eval-chain", _content_hits(eval_chain, cfg))
+
+        long_obfuscated = 'var a = eval(atob("YQ=="));' * 40
+        self.assertGreaterEqual(len(long_obfuscated), cfg["LongLineMinChars"])
+        long_hits = _content_hits(long_obfuscated, cfg)
+        self.assertIn("obfuscation-eval-chain", long_hits)
+        self.assertIn("obfuscation-long-line", long_hits)
+
+        unit = "function add(a,b){return a+b;}"
+        minified = unit * ((int(cfg["LongLineMinChars"]) // len(unit)) + 3)
+        self.assertGreaterEqual(len(minified), cfg["LongLineMinChars"])
+        self.assertNotIn("\n", minified)
+        self.assertEqual(_content_hits(minified, cfg), [])
+
+        wscript = 'var sh = new ActiveXObject("WScript.Shell");'
+        self.assertIn("wscript-shell", _content_hits(wscript, cfg))
+        self.assertNotIn("wscript-shell", _content_hits(minified, cfg))
+
+        download = (
+            'var http = new ActiveXObject("MSXML2.XMLHTTP"); '
+            'var stream = new ActiveXObject("ADODB.Stream"); '
+            'stream.SaveToFile("out.bin", 2);'
+        )
+        self.assertIn("download-exec", _content_hits(download, cfg))
+        self.assertNotIn(
+            "download-exec",
+            _content_hits('var x = new XMLHttpRequest(); x.open("GET", "/status");', cfg),
+        )
+
+        hook = "post('https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz')"
+        self.assertIn("webhook-exfil", _content_hits(hook, cfg))
+        self.assertNotIn("webhook-exfil", _content_hits("https://example.com/status", cfg))
+
+        clip = 'navigator.clipboard.writeText("bc1qheuristiconly");'
+        self.assertIn("clipboard-wallet", _content_hits(clip, cfg))
+        self.assertNotIn(
+            "clipboard-wallet",
+            _content_hits('navigator.clipboard.writeText("hello");', cfg),
+        )
+
+        bad_jar = r"javaw.exe -jar C:\Users\example\AppData\Roaming\JavaUpdate\update.jar"
+        good_jar = r'"C:\Program Files\Java\jdk\bin\java.exe" -jar "C:\Program Files\Vendor\app.jar"'
+        mixed_jar = (
+            r'"C:\Program Files\Java\jdk\bin\javaw.exe" -jar '
+            r'"C:\Users\example\AppData\Roaming\Oracle\java-update.jar"'
+        )
+        self.assertTrue(_java_user_writable_jar(bad_jar, cfg))
+        self.assertFalse(_java_user_writable_jar(good_jar, cfg))
+        self.assertTrue(_java_user_writable_jar(mixed_jar, cfg))
+
+        self.assertIsNotNone(re.search(cfg["regexes"]["RxJarRatName"], "com/adwind/Client.class"))
+        self.assertIsNone(re.search(cfg["regexes"]["RxJarRatName"], "jquery-3.6.0.min.js"))
+        self.assertIsNotNone(re.search(cfg["regexes"]["RxConfigBlobName"], "config.dat"))
+        self.assertIsNone(re.search(cfg["regexes"]["RxConfigBlobName"], "readme.txt"))
+        risky = re.compile(cfg["regexes"]["RxRiskyPerm"])
+        for perm in ("<all_urls>", "*://*/*", "webRequest", "cookies", "clipboardRead", "nativeMessaging"):
+            self.assertIsNotNone(risky.search(perm), perm)
+        self.assertIsNone(risky.search("storage"))
+        self.assertIsNone(risky.search("my_cookies_extra"))
+
+        redacted = _redact_user_paths(
+            r"C:\Users\example\AppData\Local\Temp\a.js | C:\Users\Public\Desktop\b.js",
+            cfg["regexes"]["RxUserProfilePath"],
+        )
+        self.assertNotIn("example", redacted)
+        self.assertIn("\\Users\\<user>\\", redacted)
+        self.assertIn("\\Users\\Public\\", redacted)
+
+    def test_remediate_is_opt_in_and_non_destructive(self):
+        content = (ROOT / "Remediate.ps1").read_text(encoding="utf-8")
+        code = self._strip_ps_strings_and_comments(content)
+        raw = content.replace("Remove-ItemProperty", "")
+        scrubbed = code.replace("Remove-ItemProperty", "")
+        self.assertNotIn("Remove-Item", raw)
+        self.assertNotIn("Remove-Item", scrubbed)
+        for banned in (
+            "Unregister-ScheduledTask",
+            "Invoke-WebRequest",
+            "Invoke-RestMethod",
+            "Start-BitsTransfer",
+            "WebClient",
+            "HttpClient",
+            "Invoke-Expression",
+            "Clear-Content",
+        ):
+            self.assertNotIn(banned, code, banned)
+        self.assertIn("ProgramData", content)
+        self.assertIn("ThreatHunter\\Quarantine", content)
+        self.assertIn(".quarantined", content)
+        self.assertIn("[switch]$Remediate", content)
+        self.assertIn("[bool]$Confirm = $true", content)
+        self.assertIn("[switch]$Force", content)
+        self.assertIn("[string]$MinSeverity = 'High'", content)
+        self.assertIn("[switch]$KillProcess", content)
+        self.assertIn("[switch]$IncludeSigned", content)
+        self.assertIn("[string]$Restore = ''", content)
+        self.assertIn("allowlist.json", content)
+        self.assertIn("D:P(A;;FA;;;SY)(A;;FA;;;BA)", content)
+        self.assertIn("Browser extensions are report-only", content)
+        self.assertIn("function Stop-LoggedProcess(", content)
+        run_body = _ps_function_body(content, "Disable-RunKeyValue")
+        task_body = _ps_function_body(content, "Disable-TaskAfterExport")
+        wmi_body = _ps_function_body(content, "Remove-WmiAfterExport")
+        kill_body = _ps_function_body(content, "Stop-LoggedProcess")
+        self.assertLess(run_body.find("Write-TextFile"), run_body.find("Remove-ItemProperty"))
+        self.assertLess(task_body.find("Export-ScheduledTask"), task_body.find("Disable-ScheduledTask"))
+        self.assertLess(task_body.find("Write-TextFile"), task_body.find("Disable-ScheduledTask"))
+        self.assertLess(wmi_body.find("Write-TextFile"), wmi_body.find("Remove-CimInstance"))
+        self.assertLess(kill_body.find("Add-LogLine"), kill_body.find("Stop-Process"))
+        for name in ("ThreatHunt.ps1", "ScriptHunt.ps1"):
+            hunt = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("[switch]$Remediate", hunt, name)
+            self.assertIn("if ($Remediate -or $Restore)", hunt, name)
+            self.assertIn("Remediate.ps1", hunt, name)
+            self.assertIn("-Confirm:$Confirm", hunt, name)
+        readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn("WARNING", readme)
+        self.assertIn("-Remediate", readme)
+        self.assertIn("-Confirm:$false", readme)
+        self.assertIn("-Force", readme)
+        self.assertIn("-KillProcess", readme)
+        self.assertIn("-Restore", readme)
+        ci = (ROOT.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("Invoke-Pester", ci)
+
+
+def _ps_function_body(content: str, name: str) -> str:
+    match = re.search(rf"(?m)^function {re.escape(name)}\b[^\n]*\{{", content)
+    if not match:
+        raise AssertionError(f"missing function {name}")
+    depth = 1
+    i = match.end()
+    while i < len(content) and depth:
+        if content[i] == "{":
+            depth += 1
+        elif content[i] == "}":
+            depth -= 1
+        i += 1
+    if depth:
+        raise AssertionError(f"unbalanced function {name}")
+    return content[match.start():i]
+
+
+def _ps_string_assign(content: str, name: str) -> str:
+    match = re.search(rf"(?m)^\${re.escape(name)} = '((?:''|[^'])*)'\s*$", content)
+    if not match:
+        raise AssertionError(f"missing string assignment ${name}")
+    return match.group(1).replace("''", "'")
+
+
+def _ps_number_assign(content: str, name: str) -> float:
+    match = re.search(rf"(?m)^\${re.escape(name)} = (\d+(?:\.\d+)?)\s*$", content)
+    if not match:
+        raise AssertionError(f"missing number assignment ${name}")
+    return float(match.group(1))
+
+
+def _script_hunt_config(content: str) -> dict:
+    number_names = (
+        "EvalChainMinCount",
+        "LongLineMinChars",
+        "LongLineMinEvalCalls",
+        "EntropyWithMarkers",
+        "EntropyRaw",
+        "EntropyMinChars",
+        "ConfigBlobEntropy",
+        "ConfigBlobMinBytes",
+    )
+    regex_names = [m.group(1) for m in re.finditer(r"(?m)^\$(Rx\w+) = '", content)]
+    cfg = {name: _ps_number_assign(content, name) for name in number_names}
+    cfg["regexes"] = {name: _ps_string_assign(content, name) for name in regex_names}
+    return cfg
+
+
+def _shannon(text: str) -> float:
+    if not text:
+        return 0.0
+    counts = Counter(text)
+    total = float(len(text))
+    entropy = 0.0
+    for count in counts.values():
+        p = count / total
+        entropy -= p * math.log2(p)
+    return entropy
+
+
+def _content_hits(text: str, cfg: dict) -> list:
+    """Mirror of Get-ContentHeuristics. Patterns and thresholds come from ScriptHunt.ps1."""
+    if not text:
+        return []
+    hits = []
+    patterns = cfg["regexes"]
+    eval_re = re.compile(patterns["RxEvalCall"])
+    eval_count = len(eval_re.findall(text))
+    if eval_count >= cfg["EvalChainMinCount"]:
+        hits.append("obfuscation-eval-chain")
+    for line in text.split("\n"):
+        if line.endswith("\r"):
+            line = line[:-1]
+        if len(line) >= cfg["LongLineMinChars"] and len(eval_re.findall(line)) >= cfg["LongLineMinEvalCalls"]:
+            hits.append("obfuscation-long-line")
+            break
+    if len(text) >= cfg["EntropyMinChars"]:
+        entropy = _shannon(text)
+        if entropy >= cfg["EntropyRaw"]:
+            hits.append("obfuscation-entropy")
+        elif entropy >= cfg["EntropyWithMarkers"] and eval_count >= 1:
+            hits.append("obfuscation-entropy")
+
+    def has(name: str) -> bool:
+        return re.search(patterns[name], text) is not None
+
+    if has("RxWScriptShell"):
+        hits.append("wscript-shell")
+    if has("RxActiveXSpawn"):
+        hits.append("activex-spawn")
+    if has("RxPowerShellSpawn"):
+        hits.append("powershell-spawn")
+    if has("RxFetchClient") and has("RxExecSink"):
+        hits.append("download-exec")
+    if has("RxWebhook"):
+        hits.append("webhook-exfil")
+    if has("RxClipboard") and has("RxWallet"):
+        hits.append("clipboard-wallet")
+    return hits
+
+
+def _java_user_writable_jar(command: str, cfg: dict) -> bool:
+    if command is None or command.strip() == "":
+        return False
+    patterns = cfg["regexes"]
+    if re.search(patterns["RxJavaExe"], command) is None:
+        return False
+    if re.search(patterns["RxJarSwitch"], command) is None:
+        return False
+    if re.search(patterns["RxUserWritable"], command) is None:
+        return False
+    return True
+
+
+def _redact_user_paths(text: str, pattern: str) -> str:
+    keep = {"public", "default", "default user", "all users", "defaultuser0"}
+
+    def repl(match: re.Match) -> str:
+        full = match.group(0)
+        leaf = re.split(r"[\\/]", full)[-1]
+        if leaf.casefold() in keep:
+            return full
+        slash = "/" if full.startswith("/") else "\\"
+        return f"{slash}Users{slash}<user>"
+
+    return re.sub(pattern, repl, text)
+
 
 
 class PenTestScriptTest(unittest.TestCase):
@@ -487,6 +812,8 @@ class PenTestViewerTest(unittest.TestCase):
     def test_strict_csp_no_network(self):
         self.assertIn("default-src 'none'", self.html)
         self.assertIn("connect-src 'none'", self.html)
+        self.assertNotIn("script-src 'unsafe-inline'", self.html)
+        self.assertIn("script-src 'sha256-", self.html)
         self.assertNotRegex(self.html, r"(?i)\bfetch\(|XMLHttpRequest|WebSocket|sendBeacon")
 
     def test_no_html_injection_sinks(self):
@@ -522,7 +849,12 @@ class FixPenTestFindingsTest(unittest.TestCase):
     def test_restore_supported(self):
         self.assertIn("[string]$Restore", self.content)
         self.assertIn("New-SmbShare", self.content)
+        self.assertIn("Changes = @($changes)", self.content)
+        self.assertIn("function Test-SafePath(", self.content)
 
     def test_no_dynamic_execution_or_downloads(self):
         self.assertIsNone(re.search(r"(?i)Invoke-Expression|\biex\b|Invoke-WebRequest|DownloadString", self.code))
 
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

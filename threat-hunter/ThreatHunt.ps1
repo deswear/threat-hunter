@@ -1,10 +1,28 @@
-# ThreatHunt.ps1 - Read-only heuristic threat hunting for Windows.
-# Changes NOTHING on the system. Outputs JSON + text findings.
-# Usage: powershell -ExecutionPolicy Bypass -File ThreatHunt.ps1 [-OutDir <dir>] [-BaselinePath <path>] [-SaveBaseline]
+# ThreatHunt.ps1 - Heuristic threat hunting for Windows.
+# Default is read-only. -Remediate plans fixes and does not apply them unless -Confirm:$false or -Force.
+# Usage: powershell -ExecutionPolicy Bypass -File ThreatHunt.ps1 [-OutDir <dir>] [-BaselinePath <path>] [-SaveBaseline] [-IncludeScripts] [-Remediate] [-Confirm:$false] [-Force]
 param(
     [string]$OutDir = (Join-Path $PSScriptRoot "scan-results"),
     [string]$BaselinePath = '',
-    [switch]$SaveBaseline
+    [switch]$SaveBaseline,
+    [switch]$IncludeEvents,
+    [ValidateRange(1, 2160)]
+    [int]$EventLookbackHours = 24,
+    [switch]$IncludeScripts,
+    [switch]$IncludeRules,
+    [string]$RulesPath = '',
+    [switch]$Remediate,
+    [bool]$Confirm = $true,
+    [switch]$Force,
+    [ValidateSet('Critical', 'High', 'Medium', 'Low', 'Info')]
+    [string]$MinSeverity = 'High',
+    [switch]$KillProcess,
+    [switch]$IncludeSigned,
+    [string]$AllowListPath = '',
+    [string]$Restore = '',
+    [switch]$IncludeVirusTotal,
+    [ValidateRange(1, 20)]
+    [int]$VirusTotalMaxLookups = 4
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -91,14 +109,6 @@ function ConvertTo-SafeHtml([object]$Value) {
     $encoded = [System.Net.WebUtility]::HtmlEncode($clean)
     return ($encoded -replace "'", '&#39;')
 }
-function Protect-CsvField([object]$Value) {
-    if ($null -eq $Value) { return '' }
-    $raw = [string]$Value
-    $hasFormulaPrefix = ($raw -match '^[\t\r]') -or ($raw -match '^\s*[=+\-@\t\r]')
-    $s = ($raw -replace '[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]', ' ').Trim()
-    if ($hasFormulaPrefix -or $s -match '^[=+\-@\t]') { return "'" + $s }
-    return $s
-}
 
 $OutDir = Test-SafePath $OutDir 'OutDir'
 if ($BaselinePath) { $BaselinePath = Test-SafePath $BaselinePath 'BaselinePath' }
@@ -127,6 +137,7 @@ $mitreMap = @{
     Account         = 'T1087.001'
     RootCert        = 'T1553.004'
     BrowserExt      = 'T1176'
+    ScriptHunt      = 'T1059.007'
     PSHistory       = 'T1059.001'
     EventLog        = 'T1543.003'
 }
@@ -324,6 +335,25 @@ if (Test-Path -LiteralPath $hist) { Select-String -LiteralPath $hist -Pattern $s
 Get-WinEvent -FilterHashtable @{LogName='System'; Id=7045; StartTime=(Get-Date).AddDays(-30)} -MaxEvents 30 | ForEach-Object { Add-Finding 'Low' 'EventLog' 'New service installed' "$($_.TimeCreated) $($_.Properties[0].Value) -> $($_.Properties[1].Value)" }
 $fail = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625; StartTime=(Get-Date).AddDays(-7)} -MaxEvents 500).Count
 if ($fail -gt 20) { Add-Finding 'Medium' 'EventLog' 'Failed logons (7d)' "$fail" }
+if ($IncludeEvents) {
+    Write-Host "[events] Retrospective event-log scan..."
+    $eventHunt = Join-Path $PSScriptRoot 'EventHunt.ps1'
+    if (-not (Test-Path -LiteralPath $eventHunt -PathType Leaf)) {
+        Add-Finding 'Info' 'EventHunt' 'EventHunt.ps1' 'IncludeEvents was set but EventHunt.ps1 is not beside ThreatHunt.ps1. Nothing was queried or changed.'
+    } else {
+        $eventOut = Join-Path $OutDir 'event-hunt'
+        try {
+            $eventFindings = @(& $eventHunt -OutDir $eventOut -EventLookbackHours $EventLookbackHours -PassThru)
+            foreach ($ef in $eventFindings) {
+                if ($null -ne $ef -and $ef.PSObject.Properties['Severity'] -and $ef.PSObject.Properties['Category']) {
+                    [void]$findings.Add($ef)
+                }
+            }
+        } catch {
+            Add-Finding 'Info' 'EventHunt' 'EventHunt.ps1' 'Event log scan did not finish. This scan does not change the system. See the event-hunt output folder if it was created.'
+        }
+    }
+}
 
 function Get-RiskScore($highCount, $medCount, $lowCount) {
     $rawScore = ([int]$highCount * 25) + ([int]$medCount * 8) + ([int]$lowCount * 2)
@@ -364,6 +394,65 @@ function Compare-HuntBaseline($currentFindings, $baselineFindings) {
         New = @($newItems)
         Persistent = @($persistentItems)
         Resolved = @($resolvedItems)
+    }
+}
+if ($IncludeVirusTotal) {
+    Write-Host "[virustotal] Optional hash reputation lookup..."
+    $vtHunt = Join-Path $PSScriptRoot 'VirusTotalHunt.ps1'
+    if (-not (Test-Path -LiteralPath $vtHunt -PathType Leaf)) {
+        Add-Finding 'Info' 'VirusTotal' 'VirusTotalHunt.ps1' 'IncludeVirusTotal was set but VirusTotalHunt.ps1 is not beside ThreatHunt.ps1. No hashes were sent.'
+    } else {
+        $vtOut = Join-Path $OutDir 'virustotal'
+        try {
+            $vtFindings = @(& $vtHunt -OutDir $vtOut -PassThru -MaxLookups $VirusTotalMaxLookups -Findings @($findings.ToArray()))
+            foreach ($vf in $vtFindings) {
+                if ($null -ne $vf -and $vf.PSObject.Properties['Severity'] -and $vf.PSObject.Properties['Category']) {
+                    [void]$findings.Add($vf)
+                }
+            }
+        } catch {
+            Add-Finding 'Info' 'VirusTotal' 'VirusTotalHunt.ps1' 'VirusTotal lookup did not finish. No file bytes were sent and nothing was changed.'
+        }
+    }
+}
+if ($IncludeScripts) {
+    Write-Host "[scripts] ScriptHunt read-only JavaScript/Java scan..."
+    $scriptHunt = Join-Path $PSScriptRoot 'ScriptHunt.ps1'
+    if (-not (Test-Path -LiteralPath $scriptHunt)) {
+        Add-Finding 'Low' 'ScriptHunt' 'ScriptHunt.ps1' 'IncludeScripts was set but ScriptHunt.ps1 is not beside ThreatHunt.ps1. Nothing was executed or changed.'
+    } else {
+        $scriptOut = Join-Path $OutDir 'script-hunt'
+        try {
+            $scriptFindings = @(& $scriptHunt -OutDir $scriptOut -PassThru)
+            foreach ($sf in $scriptFindings) {
+                if ($null -ne $sf -and $sf.PSObject.Properties['Severity'] -and $sf.PSObject.Properties['Category']) {
+                    [void]$findings.Add($sf)
+                }
+            }
+        } catch {
+            Add-Finding 'Low' 'ScriptHunt' 'ScriptHunt.ps1' 'ScriptHunt did not finish. This scan does not change the system. See the script-hunt output folder if it was created.'
+        }
+    }
+}
+if ($IncludeRules) {
+    Write-Host "[rules] Sigma and YARA read-only rule scan..."
+    $ruleHunt = Join-Path $PSScriptRoot 'RuleHunt.ps1'
+    if (-not (Test-Path -LiteralPath $ruleHunt -PathType Leaf)) {
+        Add-Finding 'Info' 'RuleHunt' 'RuleHunt.ps1' 'IncludeRules was set but RuleHunt.ps1 is not beside ThreatHunt.ps1. Nothing was executed or changed.'
+    } else {
+        $ruleOut = Join-Path $OutDir 'rule-hunt'
+        try {
+            $ruleArgs = @{ OutDir = $ruleOut; PassThru = $true }
+            if ($RulesPath) { $ruleArgs['RulesPath'] = $RulesPath }
+            $ruleFindings = @(& $ruleHunt @ruleArgs)
+            foreach ($rf in $ruleFindings) {
+                if ($null -ne $rf -and $rf.PSObject.Properties['Severity'] -and $rf.PSObject.Properties['Category']) {
+                    [void]$findings.Add($rf)
+                }
+            }
+        } catch {
+            Add-Finding 'Info' 'RuleHunt' 'RuleHunt.ps1' 'RuleHunt did not finish. This scan does not change the system. See the rule-hunt output folder if it was created.'
+        }
     }
 }
 $order = @{High=0;Medium=1;Low=2;Info=3}
@@ -422,3 +511,20 @@ $htmlReport | Out-File -LiteralPath (Get-SafeOutputPath $OutDir 'summary.html' '
 Write-Host ("Done. Admin={0}  RiskScore={1}/100 ({2})  High={3} Medium={4} Low={5} Info={6}" -f $isAdmin, $riskScore, $riskLevel, $highCnt, $medCnt, $lowCnt, $infoCnt)
 if ($baselineDiff) { Write-Host ("Baseline diff: NEW={0} PERSISTENT={1} RESOLVED={2}" -f $baselineDiff.NewCount, $baselineDiff.PersistentCount, $baselineDiff.ResolvedCount) }
 Write-Host "Results: $OutDir"
+if ($Remediate -or $Restore) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $remediator = Join-Path $PSScriptRoot 'Remediate.ps1'
+        if (-not (Test-Path -LiteralPath $remediator -PathType Leaf)) {
+            Write-Host 'Remediate.ps1 was not found. No changes were made.'
+        } else {
+            $findingsFile = Get-SafeOutputPath $OutDir 'findings.json' 'FindingsJson'
+            & $remediator -FindingsPath $findingsFile -OutDir $OutDir -MinSeverity $MinSeverity -Confirm:$Confirm -Remediate:$Remediate -Force:$Force -KillProcess:$KillProcess -IncludeSigned:$IncludeSigned -AllowListPath $AllowListPath -Restore $Restore | Out-Null
+        }
+    } catch {
+        Write-Host 'Remediation did not finish. Scan reports were left in place.'
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
