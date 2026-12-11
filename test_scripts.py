@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent / "threat-hunter"
-SCRIPTS = ["ThreatHunt.ps1", "ScriptHunt.ps1", "Remediate.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1", "Restart-UmdfDevices.ps1"]
+SCRIPTS = ["ThreatHunt.ps1", "ScriptHunt.ps1", "Remediate.ps1", "Hardening.ps1", "Fix-Security.ps1", "PhoneHunt.ps1", "Restart-UmdfDevices.ps1", "PenTest.ps1"]
 
 
 def _balanced_delimiters(text: str) -> bool:
@@ -755,6 +755,105 @@ def _redact_user_paths(text: str, pattern: str) -> str:
         return f"{slash}Users{slash}<user>"
 
     return re.sub(pattern, repl, text)
+
+
+
+class PenTestScriptTest(unittest.TestCase):
+    """PenTest.ps1: salt-okunur öz-denetim; sömürü, değişiklik ve dış hedef taraması yok."""
+
+    def setUp(self):
+        self.content = (ROOT / "PenTest.ps1").read_text(encoding="utf-8")
+        self.code = ThreatHunterScriptsTest._strip_ps_strings_and_comments(self.content)
+
+    def test_no_exploit_or_change_commands(self):
+        forbidden = re.compile(r"(?i)\b(Set-ItemProperty|New-ItemProperty|Remove-Item|Set-Acl|Start-Process|"
+                               r"Stop-Service|Set-Service|Disable-\w+|Enable-\w+|Set-NetFirewall\w*|Invoke-Expression|iex)\b")
+        self.assertIsNone(forbidden.search(self.code))
+
+    def test_no_external_target_scanning(self):
+        self.assertIsNone(re.search(r"(?i)Test-NetConnection|Test-Connection|TcpClient|Get-NetTCPConnection\s+-RemoteAddress", self.code))
+
+    def test_dashboard_upload_https_only_and_key_not_logged(self):
+        self.assertIn("https://", self.content)
+        self.assertIn("Tls12", self.content)
+        self.assertNotIn("Write-Host $ApiKey", self.content)
+        self.assertNotIn("Write-Host $DashboardUrl", self.content)
+
+    def test_safe_output_and_csp_and_csv(self):
+        for fn in ("Test-SafePath(", "Get-SafeOutputPath(", "ConvertTo-SafeHtml(", "Protect-CsvField("):
+            self.assertIn(fn, self.content)
+        self.assertIn("Content-Security-Policy", self.content)
+        self.assertIn("Export-Csv -LiteralPath", self.content)
+
+    def test_mitre_and_baseline_and_risk(self):
+        self.assertIn("function Get-MitreTechnique($cat)", self.content)
+        self.assertIn("T1574.009", self.content)
+        self.assertIn("function Compare-HuntBaseline(", self.content)
+        self.assertIn("baseline.json", self.content)
+        self.assertIn("function Get-RiskScore(", self.content)
+
+    def test_no_locale_sensitive_case_ops(self):
+        self.assertNotRegex(self.code, r"\.To(Lower|Upper)\(")
+        self.assertIsNone(re.search(r"Ä±|Ã§|ÅŸ|Ã¼|Ã¶|ÄŸ|â€|\ufffd", self.content))
+
+    def test_no_password_values_in_output(self):
+        # Parolalar yalnızca varlık olarak raporlanır; değer yazılmaz.
+        self.assertNotIn("Key Content = $", self.content)
+        self.assertIn("(names/keys not shown)", self.content)
+        self.assertIn("(value present; not shown)", self.content)
+
+
+class PenTestViewerTest(unittest.TestCase):
+    """Yerel görüntüleyici: ağ yok, innerHTML yok, sıkı CSP."""
+
+    def setUp(self):
+        self.html = (ROOT / "PenTestViewer.html").read_text(encoding="utf-8")
+
+    def test_strict_csp_no_network(self):
+        self.assertIn("default-src 'none'", self.html)
+        self.assertIn("connect-src 'none'", self.html)
+        self.assertNotIn("script-src 'unsafe-inline'", self.html)
+        self.assertIn("script-src 'sha256-", self.html)
+        self.assertNotRegex(self.html, r"(?i)\bfetch\(|XMLHttpRequest|WebSocket|sendBeacon")
+
+    def test_no_html_injection_sinks(self):
+        self.assertNotRegex(self.html, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(")
+        self.assertIn("textContent", self.html)
+
+    def test_reads_only_local_file(self):
+        self.assertIn("FileReader", self.html)
+        self.assertIn('type="file"', self.html)
+
+
+class FixPenTestFindingsTest(unittest.TestCase):
+    """Fix-PenTestFindings.ps1: varsayılan kuru çalıştırma, önce yedek, geri alma."""
+
+    def setUp(self):
+        self.content = (ROOT / "Fix-PenTestFindings.ps1").read_text(encoding="utf-8")
+        self.code = ThreatHunterScriptsTest._strip_ps_strings_and_comments(self.content)
+
+    def test_dry_run_is_default(self):
+        self.assertIn("[switch]$Apply", self.content)
+        self.assertIn("Dry run only", self.content)
+
+    def test_backup_written_before_any_change(self):
+        backup = self.code.index("ConvertTo-Json -Depth 4 | Out-File")
+        apply_loop = self.code.index("foreach ($c in $changes)")  # ana uygulama döngüsü; geri alma bölümü değil
+        for x in ("Remove-SmbShare", "Set-ItemProperty -LiteralPath $c.Path", "Set-SmbServerConfiguration -RequireSecuritySignature $true"):
+            self.assertLess(backup, self.code.index(x, apply_loop), x)
+
+    def test_shares_limited_to_users_path(self):
+        self.assertIn("$_.Path -eq 'C:\\Users'", self.content)
+        self.assertIn("$_.Name -in 'Users','123'", self.content)
+
+    def test_restore_supported(self):
+        self.assertIn("[string]$Restore", self.content)
+        self.assertIn("New-SmbShare", self.content)
+        self.assertIn("Changes = @($changes)", self.content)
+        self.assertIn("function Test-SafePath(", self.content)
+
+    def test_no_dynamic_execution_or_downloads(self):
+        self.assertIsNone(re.search(r"(?i)Invoke-Expression|\biex\b|Invoke-WebRequest|DownloadString", self.code))
 
 
 if __name__ == "__main__":

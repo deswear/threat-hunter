@@ -11,6 +11,9 @@ Security scanners for this Windows PC and a connected Android phone. Scans are r
 | `threat-hunter/Fix-Security.ps1` | Changes after confirmation | Interactive hardening with backups and undo notes |
 | `threat-hunter/PhoneHunt.ps1` | Read-only | Android scan over adb |
 | `threat-hunter/Restart-UmdfDevices.ps1` | Changes device state | Restarts devices stuck after a UMDF failure |
+| `threat-hunter/PenTest.ps1` | Read-only | Local attack-surface and privilege-escalation self-audit (unquoted/writable services, PATH, autoruns, AlwaysInstallElevated, autologon/unattend/Wi-Fi key presence, LLMNR/NetBIOS/WPAD, SMB signing, shares, firewall, account policy) |
+| `threat-hunter/Fix-PenTestFindings.ps1` | Dry run unless `-Apply` | Reversible fixes (with JSON backup and `-Restore`) for LLMNR, NetBIOS, SMB signing, and exposed `C:\Users` shares |
+| `threat-hunter/PenTestViewer.html` | Offline browser viewer | Hash-CSP local `summary.json` viewer (`connect-src 'none'`, `FileReader` only) |
 
 ## Quick start
 
@@ -134,3 +137,14 @@ Only SHA-256 hashes are sent, with HTTP GET, to the VirusTotal v3 file endpoint.
 powershell -ExecutionPolicy Bypass -File threat-hunter\ThreatHunt.ps1 -IncludeVirusTotal
 powershell -ExecutionPolicy Bypass -File threat-hunter\VirusTotalHunt.ps1 -OutDir .\scan-results -Hashes <sha256>
 ```
+
+## Local attack-surface self-audit (`PenTest.ps1`)
+
+Run a read-only local privilege-escalation and network-poisoning posture check on this PC (no exploits, no system changes, no external target scanning):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File threat-hunter\PenTest.ps1
+powershell -ExecutionPolicy Bypass -File threat-hunter\Fix-PenTestFindings.ps1
+```
+
+Open `threat-hunter/PenTestViewer.html` locally in any browser and pick `pentest-results/summary.json` to inspect findings offline under a strict `connect-src 'none'` + SHA-256 `script-src` Content-Security-Policy.
